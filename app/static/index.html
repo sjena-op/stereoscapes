@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Stereoscapes — Stereo Photo Gallery &amp; Alignment Studio</title>
+  <link rel="icon" type="image/png" href="/static/assets/favicon.png?v=5" />
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
+</head>
+
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/static/assets/logo.png?v=5" alt="Stereoscapes" class="brand-logo" />
+      <h1 class="sr-only">Stereoscapes</h1>
+      <p class="brand-sub">STEREOSCAPES STUDIO</p>
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="Main Navigation">
+      <button class="tab-btn active" data-tab="upload" role="tab" aria-selected="true">
+        Upload
+      </button>
+      <button class="tab-btn" data-tab="gallery" role="tab" aria-selected="false">
+        Gallery <span id="galleryCountBadge" class="badge">0</span>
+      </button>
+      <button class="tab-btn" data-tab="logs" role="tab" aria-selected="false">
+        Logs &amp; Config
+      </button>
+    </nav>
+
+    <div class="global-mode-wrap">
+      <span class="mode-caption">Viewing Mode</span>
+      <button id="globalViewingModeBtn" class="mode-toggle-btn" type="button"
+        title="Switch entire gallery between Parallel (L|R) and Cross-Eye (R|L)">
+        <span class="mode-pill mode-parallel">Parallel (L | R)</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- ==================== UPLOAD TAB ==================== -->
+    <section id="tab-upload" class="tab-panel active">
+      <div class="upload-grid">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Upload Stereo Photographs</h2>
+            <div class="segmented" role="group" aria-label="Upload mode">
+              <button type="button" id="modeBulkBtn" class="seg-btn active">Bulk Dump</button>
+              <button type="button" id="modeSeqBtn" class="seg-btn">Sequential (L → R)</button>
+            </div>
+          </div>
+
+          <!-- Bulk Upload Mode -->
+          <div id="bulkUploadPane">
+            <p class="hint">
+              Drop a batch of mixed stereo photos. Files are staged in a temporary directory, grouped by
+              pixel similarity &amp; filename timestamp closeness, and classified into Left / Right views.
+            </p>
+            <div id="bulkDropZone" class="drop-zone" tabindex="0">
+              <input id="bulkFileInput" type="file" accept=".jpg,.jpeg,.png,.webp,image/*" multiple hidden />
+              <div class="drop-title">Drop stereo photos here or <span class="link-text">browse files</span></div>
+              <div class="drop-sub">Supports JPG, JPEG, PNG, WEBP</div>
+            </div>
+
+            <div id="bulkQueueWrap" class="queue-wrap hidden">
+              <div class="queue-header">
+                <span id="bulkQueueCount">0 files queued</span>
+                <button type="button" id="clearBulkQueueBtn" class="btn btn-ghost btn-sm">Clear</button>
+              </div>
+              <ul id="bulkQueueList" class="file-chip-list"></ul>
+            </div>
+
+            <div class="action-row">
+              <button type="button" id="runBulkUploadBtn" class="btn btn-primary" disabled>
+                Upload &amp; Auto-Group Scenes
+              </button>
+            </div>
+          </div>
+
+          <!-- Sequential Upload Mode -->
+          <div id="seqUploadPane" class="hidden">
+            <p class="hint">
+              Upload one scene explicitly in sequence: select the Left-eye image first, then the Right-eye image.
+            </p>
+            <div class="seq-slots">
+              <div class="seq-slot" id="seqLeftSlot">
+                <div class="seq-step-badge">1. Left-Eye Image (L)</div>
+                <input id="seqLeftInput" type="file" accept=".jpg,.jpeg,.png,.webp,image/*" hidden />
+                <div class="seq-preview-box" id="seqLeftPreviewBox">
+                  <span>Click or drop Left image</span>
+                </div>
+                <div id="seqLeftName" class="seq-file-name">No file selected</div>
+              </div>
+
+              <div class="seq-slot" id="seqRightSlot">
+                <div class="seq-step-badge">2. Right-Eye Image (R)</div>
+                <input id="seqRightInput" type="file" accept=".jpg,.jpeg,.png,.webp,image/*" hidden />
+                <div class="seq-preview-box" id="seqRightPreviewBox">
+                  <span>Click or drop Right image</span>
+                </div>
+                <div id="seqRightName" class="seq-file-name">No file selected</div>
+              </div>
+            </div>
+
+            <div class="seq-meta-fields">
+              <label>
+                <span>Scene Label (optional)</span>
+                <input type="text" id="seqLabelInput" placeholder="e.g., Amber Fort Walk" />
+              </label>
+              <label>
+                <span>Caption (optional)</span>
+                <input type="text" id="seqCaptionInput" placeholder="Notes on depth or location" />
+              </label>
+            </div>
+
+            <div class="action-row">
+              <button type="button" id="runSeqUploadBtn" class="btn btn-primary" disabled>
+                Save Stereo Scene
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- imagedump Quick Import Panel -->
+        <aside class="panel">
+          <div class="panel-header">
+            <h2><code>imagedump/</code> Staging Folder</h2>
+            <button type="button" id="refreshDumpBtn" class="btn btn-ghost btn-sm">Refresh</button>
+          </div>
+          <p class="hint">
+            Inspect images waiting in the local <code>imagedump/</code> directory and run the grouping &amp; L/R
+            pipeline directly.
+          </p>
+          <ul id="imagedumpList" class="dump-file-list">
+            <li class="muted">Checking imagedump/...</li>
+          </ul>
+          <div class="action-row">
+            <button type="button" id="importDumpBtn" class="btn btn-accent">
+              Import &amp; Process <code>imagedump/</code>
+            </button>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Live Execution Trace -->
+      <div class="panel trace-panel">
+        <div class="panel-header">
+          <h2>Pipeline Step-by-Step Trace</h2>
+          <div class="trace-actions">
+            <span id="uploadStatusMsg" class="status-text"></span>
+            <button type="button" id="goToGalleryBtn" class="btn btn-ghost btn-sm hidden">
+              View in Gallery →
+            </button>
+          </div>
+        </div>
+        <div id="uploadResultSummary" class="result-summary hidden"></div>
+        <div id="uploadTraceLogs" class="trace-log-box">
+          <div class="muted">Run an upload or import to inspect step-by-step grouping, L/R pose detection, and DB
+            persistence logs.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== GALLERY TAB ==================== -->
+    <section id="tab-gallery" class="tab-panel">
+      <div class="gallery-toolbar panel">
+        <div class="toolbar-row">
+          <input id="gallerySearchInput" type="search" placeholder="Search scenes..." aria-label="Search scenes" />
+          <button type="button" id="galleryModeToggleBtn" class="btn btn-secondary btn-sm">
+            Parallel (L | R)
+          </button>
+          <button type="button" id="guidesToggleBtn" class="btn btn-ghost btn-sm">
+            Guides
+          </button>
+          <div class="meta-toggle-group" role="group" aria-label="Toggle image metadata overlays">
+            <button type="button" class="btn btn-ghost btn-xs meta-toggle-btn active" data-meta-toggle="eye"
+              title="Toggle L/R eye badge">L/R</button>
+            <button type="button" class="btn btn-ghost btn-xs meta-toggle-btn active" data-meta-toggle="filename"
+              title="Toggle filename overlay">File</button>
+            <button type="button" class="btn btn-ghost btn-xs meta-toggle-btn active" data-meta-toggle="exif"
+              title="Toggle EXIF time overlay">EXIF</button>
+          </div>
+          <label class="gap-control"
+            title="Master stereo zoom (shrinks pairs for easier cross-eye viewing on large displays)">
+            <span>Zoom <strong id="masterZoomVal">100%</strong></span>
+            <input id="masterZoomSlider" type="range" min="25" max="100" value="100" />
+          </label>
+          <label class="gap-control" title="Space between Left and Right frames">
+            <span>Gap <strong id="pairGapVal">8</strong>px</span>
+            <input id="pairGapSlider" type="range" min="0" max="48" value="8" />
+          </label>
+          <button type="button" id="sortExifBtn" class="btn btn-secondary btn-sm"
+            title="Sort all scenes by the Left image's EXIF capture time">
+            L EXIF ↑
+          </button>
+          <button type="button" id="autoAlignAllBtn" class="btn btn-accent btn-sm"
+            title="Run auto-alignment on every scene">
+            Align All
+          </button>
+          <button type="button" id="resetAllBtn" class="btn btn-danger btn-sm"
+            title="Reset X/Y alignment to (0, 0) on every scene">
+            Reset All
+          </button>
+        </div>
+      </div>
+
+      <div id="galleryEmptyState" class="panel empty-state hidden">
+        <h3>No stereo scenes yet</h3>
+        <p>Upload stereo pairs or import from <code>imagedump/</code> on the Upload tab to get started.</p>
+        <button type="button" id="emptyGoUploadBtn" class="btn btn-primary">Go to Upload</button>
+      </div>
+
+      <div id="galleryList" class="gallery-list"></div>
+    </section>
+
+    <!-- ==================== LOGS & CONFIG TAB ==================== -->
+    <section id="tab-logs" class="tab-panel">
+      <div class="logs-config-grid">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Configurable Gallery &amp; Matching Settings</h2>
+          </div>
+          <form id="settingsForm" class="settings-form">
+            <label>
+              <span class="label-with-info">
+                Global Viewing Mode (Cross-Parallel)
+                <span class="info-tip" tabindex="0"
+                  data-tooltip="Parallel places Left on the left and Right on the right. Cross-Eye swaps physical slots (R | L) across the entire gallery. Best default: Parallel (L | R)."
+                  aria-label="Help: Global Viewing Mode">i</span>
+              </span>
+              <select id="cfgViewingMode" name="viewing_mode">
+                <option value="parallel">Parallel (Left on Left | Right on Right)</option>
+                <option value="cross">Cross-Eye (Right on Left | Left on Right)</option>
+              </select>
+            </label>
+            <label>
+              <span class="label-with-info">
+                Time Priority Weight (0.0 – 1.0)
+                <span class="info-tip" tabindex="0"
+                  data-tooltip="Balances timestamp closeness vs visual similarity when grouping bulk uploads. Higher values prioritize pairs shot seconds apart; lower values rely more on pixel/SIFT features. Best default: 0.55."
+                  aria-label="Help: Time Priority Weight">i</span>
+              </span>
+              <input id="cfgTimeWeight" name="time_priority_weight" type="number" min="0" max="1" step="0.05" />
+            </label>
+            <label>
+              <span class="label-with-info">
+                Time Decay Window (seconds)
+                <span class="info-tip" tabindex="0"
+                  data-tooltip="Controls how rapidly the timestamp closeness score decays as seconds between two shots increase (decay scale = window / 4). Best default: 120 seconds."
+                  aria-label="Help: Time Decay Window">i</span>
+              </span>
+              <input id="cfgMaxTimeWindow" name="max_time_window_sec" type="number" min="5" max="86400" step="5" />
+            </label>
+            <label>
+              <span class="label-with-info">
+                Min Visual Similarity Threshold (0.0 – 1.0)
+                <span class="info-tip" tabindex="0"
+                  data-tooltip="Minimum visual similarity required so unrelated scenes captured close in time are never paired together. Raise if false pairs occur; lower for wide-baseline shots. Best default: 0.22."
+                  aria-label="Help: Min Visual Similarity Threshold">i</span>
+              </span>
+              <input id="cfgMinVisual" name="min_visual_similarity" type="number" min="0" max="1" step="0.02" />
+            </label>
+            <label>
+              <span class="label-with-info">
+                Reference Alignment Width (px)
+                <span class="info-tip" tabindex="0"
+                  data-tooltip="Virtual reference image width used to normalize stored ±px alignment offsets consistently between gallery cards and fullscreen view. Best default: 1000 px."
+                  aria-label="Help: Reference Alignment Width">i</span>
+              </span>
+              <input id="cfgRefWidth" name="reference_width_px" type="number" min="200" max="4000" step="50" />
+            </label>
+            <div class="setting-toggle-row">
+              <span class="label-with-info">
+                UI Toggle Animations
+                <span class="info-tip" tabindex="0"
+                  data-tooltip="Enables swift 160ms transitions when toggling viewing modes, overlays, guides, tabs, and L/R swaps. Turn off for instant zero-motion switching. Best default: Enabled."
+                  aria-label="Help: UI Toggle Animations">i</span>
+              </span>
+              <label class="toggle-switch">
+                <input id="cfgAnimationsEnabled" name="animations_enabled" type="checkbox" checked />
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              </label>
+            </div>
+            <div class="action-row">
+              <button type="submit" class="btn btn-primary">Save Settings</button>
+              <button type="button" id="resetSettingsBtn" class="btn btn-ghost">Reset to Best Defaults</button>
+            </div>
+            <div id="settingsSaveMsg" class="settings-feedback hidden" role="status" aria-live="polite"></div>
+          </form>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Step-by-Step Execution Logs</h2>
+            <div class="log-controls">
+              <select id="logStageFilter">
+                <option value="">All Stages</option>
+                <option value="UPLOAD_BULK">UPLOAD_BULK</option>
+                <option value="IMPORT_DUMP">IMPORT_DUMP</option>
+                <option value="UPLOAD_SEQUENTIAL">UPLOAD_SEQUENTIAL</option>
+                <option value="IMAGE_LOAD">IMAGE_LOAD</option>
+                <option value="PAIR_SIMILARITY">PAIR_SIMILARITY</option>
+                <option value="LR_DETECTION">LR_DETECTION</option>
+                <option value="SCENE_GROUP">SCENE_GROUP</option>
+                <option value="AUTO_ALIGN">AUTO_ALIGN</option>
+                <option value="AUTO_ALIGN_ALL">AUTO_ALIGN_ALL</option>
+                <option value="RESET_ALL">RESET_ALL</option>
+                <option value="SCENE_REORDER">SCENE_REORDER</option>
+                <option value="SCENE_SORT_EXIF">SCENE_SORT_EXIF</option>
+                <option value="DB_SAVE">DB_SAVE</option>
+                <option value="LR_TOGGLE">LR_TOGGLE</option>
+                <option value="SCENE_UPDATE">SCENE_UPDATE</option>
+                <option value="SETTINGS_UPDATE">SETTINGS_UPDATE</option>
+                <option value="SETTINGS_RESET">SETTINGS_RESET</option>
+              </select>
+              <button type="button" id="refreshLogsBtn" class="btn btn-ghost btn-sm">Refresh</button>
+              <button type="button" id="clearLogsBtn" class="btn btn-danger btn-sm">Clear</button>
+            </div>
+          </div>
+          <div class="logs-table-wrap">
+            <table class="logs-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Stage</th>
+                  <th>Run</th>
+                  <th>Message &amp; Details</th>
+                </tr>
+              </thead>
+              <tbody id="logsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== FULLSCREEN STEREO VIEWER ==================== -->
+  <div id="fullscreenModal" class="fs-modal hidden" role="dialog" aria-modal="true"
+    aria-label="Fullscreen Stereo Viewer">
+    <div class="fs-hud-top">
+      <div class="fs-title-group">
+        <button type="button" id="fsPrevBtn" class="btn btn-ghost btn-sm" title="Previous Scene (Left Arrow)">←
+          Prev</button>
+        <span id="fsSceneTitle" class="fs-scene-title">Scene</span>
+        <button type="button" id="fsNextBtn" class="btn btn-ghost btn-sm" title="Next Scene (Right Arrow)">Next
+          →</button>
+      </div>
+      <div class="fs-actions">
+        <div class="meta-toggle-group" role="group" aria-label="Toggle fullscreen metadata overlays">
+          <button type="button" class="btn btn-ghost btn-xs meta-toggle-btn active" data-meta-toggle="eye">L/R</button>
+          <button type="button" class="btn btn-ghost btn-xs meta-toggle-btn active"
+            data-meta-toggle="filename">File</button>
+          <button type="button" class="btn btn-ghost btn-xs meta-toggle-btn active"
+            data-meta-toggle="exif">EXIF</button>
+        </div>
+        <label class="gap-control">
+          <span>Zoom: <strong id="fsZoomVal">100%</strong></span>
+          <input id="fsZoomSlider" type="range" min="25" max="100" value="100" />
+        </label>
+        <button type="button" id="fsModeBtn" class="btn btn-secondary btn-sm" title="Switch Parallel / Cross-Eye (C)">
+          Parallel
+        </button>
+        <button type="button" id="fsCloseBtn" class="btn btn-danger btn-sm" title="Close (Esc)">
+          Close ✕
+        </button>
+      </div>
+    </div>
+
+    <div class="fs-viewport" id="fsViewport">
+      <div class="stereo-slot fs-slot" id="fsSlotLeft">
+        <span class="eye-badge" id="fsBadgeLeft">L</span>
+        <img id="fsImgLeft" alt="Left slot stereo view" draggable="false" />
+        <span class="slot-filename" id="fsFilenameLeft"></span>
+        <span class="slot-exif-time" id="fsExifLeft"></span>
+        <div class="align-guide-line"></div>
+      </div>
+      <div class="stereo-slot fs-slot" id="fsSlotRight">
+        <span class="eye-badge" id="fsBadgeRight">R</span>
+        <img id="fsImgRight" alt="Right slot stereo view" draggable="false" />
+        <span class="slot-filename" id="fsFilenameRight"></span>
+        <span class="slot-exif-time" id="fsExifRight"></span>
+        <div class="align-guide-line"></div>
+      </div>
+    </div>
+
+    <div class="fs-hud-bottom">
+      <div class="slider-group">
+        <label>H (X): <strong id="fsOffsetXVal">0 px</strong></label>
+        <button type="button" class="btn btn-ghost btn-xs" id="fsDecXBtn">−</button>
+        <input id="fsSliderX" type="range" min="-200" max="200" value="0" />
+        <button type="button" class="btn btn-ghost btn-xs" id="fsIncXBtn">+</button>
+      </div>
+      <div class="slider-group">
+        <label>V (Y): <strong id="fsOffsetYVal">0 px</strong></label>
+        <button type="button" class="btn btn-ghost btn-xs" id="fsDecYBtn">−</button>
+        <input id="fsSliderY" type="range" min="-200" max="200" value="0" />
+        <button type="button" class="btn btn-ghost btn-xs" id="fsIncYBtn">+</button>
+      </div>
+      <div class="fs-bottom-actions">
+        <button type="button" id="fsResetAlignBtn" class="btn btn-ghost btn-sm">Reset (0, 0)</button>
+        <button type="button" id="fsAutoAlignBtn" class="btn btn-accent btn-sm">Auto-Align</button>
+        <button type="button" id="fsGuidesBtn" class="btn btn-ghost btn-sm"
+          title="Toggle alignment guides (G)">Guides</button>
+        <button type="button" id="fsToggleLrBtn" class="btn btn-secondary btn-sm"
+          title="Swap Left & Right images (S)">Toggle L-R</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=4"></script>
+</body>
+
+</html>
