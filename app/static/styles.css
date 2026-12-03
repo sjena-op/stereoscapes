@@ -499,26 +499,93 @@ select:focus {
   gap: 12px;
 }
 
-.dump-file-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  max-height: 220px;
+.unpaired-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+  gap: 10px;
+  max-height: 270px;
   overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  padding: 2px;
 }
 
-.dump-file-item {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 0.8rem;
+.unpaired-item {
+  position: relative;
   background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 6px 10px;
+  border: 2px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  cursor: pointer;
+  transition: border-color 140ms ease, transform 120ms ease;
+}
+
+.unpaired-item:hover {
+  border-color: var(--muted);
+}
+
+.unpaired-item.is-selected-left {
+  border-color: var(--left-badge);
+}
+
+.unpaired-item.is-selected-right {
+  border-color: var(--right-badge);
+}
+
+.unpaired-thumb {
+  width: 100%;
+  height: 90px;
+  object-fit: cover;
+  display: block;
+  background: #000;
+}
+
+.unpaired-meta {
+  padding: 5px 7px;
+  font-size: 0.72rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.unpaired-sel-badge {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 800;
+  color: #fff;
+}
+
+.unpaired-sel-badge.is-left {
+  background: rgba(37, 99, 235, 0.9);
+}
+
+.unpaired-sel-badge.is-right {
+  background: rgba(217, 119, 6, 0.9);
+}
+
+.unpaired-del-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(0, 0, 0, 0.72);
+  color: #fca5a5;
+  font-size: 0.72rem;
+  line-height: 1;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.unpaired-actions {
+  flex-wrap: wrap;
 }
 
 .muted {
@@ -1021,24 +1088,24 @@ body.show-guides .align-guide-line {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
 }
 
 .slider-group {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 0.82rem;
+  gap: 5px;
+  font-size: 0.8rem;
   color: var(--muted);
 }
 
 .slider-group input[type="range"] {
-  width: 140px;
+  width: 112px;
 }
 
 .offset-readout {
   display: inline-block;
-  min-width: 54px;
+  min-width: 50px;
   text-align: right;
   color: var(--text);
   font-variant-numeric: tabular-nums;

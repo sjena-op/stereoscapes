@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Stereoscapes — Stereo Photo Gallery &amp; Alignment Studio</title>
   <link rel="icon" type="image/png" href="/static/assets/favicon.png?v=5" />
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
 </head>
 
 <body>
@@ -122,22 +122,25 @@
           </div>
         </div>
 
-        <!-- imagedump Quick Import Panel -->
+        <!-- Unpaired Staging Queue Panel -->
         <aside class="panel">
           <div class="panel-header">
-            <h2><code>imagedump/</code> Staging Folder</h2>
-            <button type="button" id="refreshDumpBtn" class="btn btn-ghost btn-sm">Refresh</button>
+            <h2>Unpaired Staging Queue <span id="unpairedCountBadge" class="badge">0</span></h2>
+            <button type="button" id="refreshUnpairedBtn" class="btn btn-ghost btn-sm">Refresh</button>
           </div>
           <p class="hint">
-            Inspect images waiting in the local <code>imagedump/</code> directory and run the grouping &amp; L/R
-            pipeline directly.
+            Any uploaded photos that could not be auto-paired are saved here instead of discarded.
+            Click <strong>1st = Left</strong> and <strong>2nd = Right</strong> to pair manually, or re-run auto-match.
           </p>
-          <ul id="imagedumpList" class="dump-file-list">
-            <li class="muted">Checking imagedump/...</li>
-          </ul>
-          <div class="action-row">
-            <button type="button" id="importDumpBtn" class="btn btn-accent">
-              Import &amp; Process <code>imagedump/</code>
+          <div id="unpairedList" class="unpaired-grid">
+            <div class="muted">No unpaired images waiting.</div>
+          </div>
+          <div class="action-row unpaired-actions">
+            <button type="button" id="pairSelectedBtn" class="btn btn-primary btn-sm" disabled>
+              Pair Selected (L → R)
+            </button>
+            <button type="button" id="reprocessUnpairedBtn" class="btn btn-accent btn-sm" disabled>
+              Re-Run Auto-Match
             </button>
           </div>
         </aside>
@@ -156,8 +159,7 @@
         </div>
         <div id="uploadResultSummary" class="result-summary hidden"></div>
         <div id="uploadTraceLogs" class="trace-log-box">
-          <div class="muted">Run an upload or import to inspect step-by-step grouping, L/R pose detection, and DB
-            persistence logs.</div>
+          <div class="muted">Run an upload to inspect step-by-step deduplication, sliding-window grouping, L/R pose detection, and DB persistence logs.</div>
         </div>
       </div>
     </section>
@@ -211,7 +213,7 @@
 
       <div id="galleryEmptyState" class="panel empty-state hidden">
         <h3>No stereo scenes yet</h3>
-        <p>Upload stereo pairs or import from <code>imagedump/</code> on the Upload tab to get started.</p>
+        <p>Upload stereo pairs on the Upload tab to get started.</p>
         <button type="button" id="emptyGoUploadBtn" class="btn btn-primary">Go to Upload</button>
       </div>
 
@@ -258,6 +260,15 @@
             </label>
             <label>
               <span class="label-with-info">
+                Pair Search Window (seconds)
+                <span class="info-tip" tabindex="0"
+                  data-tooltip="Sliding-window cutoff for bulk auto-grouping: images captured further apart than this limit are never compared, avoiding O(N²) slowdown on large batches. Best default: 3600 seconds (1 hour)."
+                  aria-label="Help: Pair Search Window">i</span>
+              </span>
+              <input id="cfgPairSearchWindow" name="pair_search_window_sec" type="number" min="10" max="604800" step="60" />
+            </label>
+            <label>
+              <span class="label-with-info">
                 Min Visual Similarity Threshold (0.0 – 1.0)
                 <span class="info-tip" tabindex="0"
                   data-tooltip="Minimum visual similarity required so unrelated scenes captured close in time are never paired together. Raise if false pairs occur; lower for wide-baseline shots. Best default: 0.22."
@@ -301,12 +312,16 @@
               <select id="logStageFilter">
                 <option value="">All Stages</option>
                 <option value="UPLOAD_BULK">UPLOAD_BULK</option>
-                <option value="IMPORT_DUMP">IMPORT_DUMP</option>
                 <option value="UPLOAD_SEQUENTIAL">UPLOAD_SEQUENTIAL</option>
+                <option value="DUPLICATE_SKIP">DUPLICATE_SKIP</option>
+                <option value="SLIDING_WINDOW">SLIDING_WINDOW</option>
                 <option value="IMAGE_LOAD">IMAGE_LOAD</option>
                 <option value="PAIR_SIMILARITY">PAIR_SIMILARITY</option>
                 <option value="LR_DETECTION">LR_DETECTION</option>
                 <option value="SCENE_GROUP">SCENE_GROUP</option>
+                <option value="UNPAIRED_STAGE">UNPAIRED_STAGE</option>
+                <option value="UNPAIRED_PAIR">UNPAIRED_PAIR</option>
+                <option value="UNPAIRED_DELETE">UNPAIRED_DELETE</option>
                 <option value="AUTO_ALIGN">AUTO_ALIGN</option>
                 <option value="AUTO_ALIGN_ALL">AUTO_ALIGN_ALL</option>
                 <option value="RESET_ALL">RESET_ALL</option>
@@ -407,8 +422,14 @@
         <input id="fsSliderY" type="range" min="-200" max="200" value="0" />
         <button type="button" class="btn btn-ghost btn-xs" id="fsIncYBtn">+</button>
       </div>
+      <div class="slider-group">
+        <label>Rot (°): <strong id="fsRotVal">0.0°</strong></label>
+        <button type="button" class="btn btn-ghost btn-xs" id="fsDecRotBtn">−</button>
+        <input id="fsSliderRot" type="range" min="-5" max="5" step="0.1" value="0" />
+        <button type="button" class="btn btn-ghost btn-xs" id="fsIncRotBtn">+</button>
+      </div>
       <div class="fs-bottom-actions">
-        <button type="button" id="fsResetAlignBtn" class="btn btn-ghost btn-sm">Reset (0, 0)</button>
+        <button type="button" id="fsResetAlignBtn" class="btn btn-ghost btn-sm">Reset (0,0,0°)</button>
         <button type="button" id="fsAutoAlignBtn" class="btn btn-accent btn-sm">Auto-Align</button>
         <button type="button" id="fsGuidesBtn" class="btn btn-ghost btn-sm"
           title="Toggle alignment guides (G)">Guides</button>
@@ -418,7 +439,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=6"></script>
+  <script src="/static/app.js?v=7"></script>
 </body>
 
 </html>

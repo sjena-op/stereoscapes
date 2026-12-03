@@ -16,8 +16,12 @@
     showGuides: false,
     animationsEnabled: true,
     bulkFiles: [],
+    unpairedItems: [],
+    unpairedSelectedIds: [],
     seqLeftFile: null,
     seqRightFile: null,
+    seqLeftPreviewUrl: null,
+    seqRightPreviewUrl: null,
     fsSceneId: null,
     dragSceneId: null,
     settingsFeedbackTimer: null,
@@ -41,6 +45,12 @@
   function formatSignedPx(val) {
     const n = Number(val) || 0;
     return `${n > 0 ? "+" : ""}${n} px`;
+  }
+
+  function formatSignedDeg(val) {
+    const n = Number(val) || 0;
+    const fixed = Math.abs(n) < 0.05 ? 0 : n;
+    return `${fixed > 0 ? "+" : ""}${fixed.toFixed(1)}°`;
   }
 
   function formatExifTime(isoStr) {
@@ -330,15 +340,23 @@
 
     const tx = (Number(scene.offset_x) || 0) * scale;
     const ty = (Number(scene.offset_y) || 0) * scale;
+    const rotDeg = Number(scene.rotation_deg) || 0;
+    const halfRotDeg = rotDeg / 2;
+    const halfRad = (Math.abs(halfRotDeg) * Math.PI) / 180;
 
-    // Split shift symmetrically (-tx/2 on L, +tx/2 on R) and scale slightly so
-    // neither frame exposes a black edge and the visual pair gap stays exact in all modes.
+    // Split shift and half-rotation symmetrically (- on L, + on R) and scale slightly so
+    // neither frame exposes a black edge or corner and the visual pair gap stays exact.
     const rx = Math.min(0.45, Math.abs(tx) / Math.max(1, slotW));
     const ry = Math.min(0.45, Math.abs(ty) / Math.max(1, slotH));
-    const cropScale = 1 / (1 - Math.max(rx, ry));
+    const aspect = Math.max(0.2, slotW / Math.max(1, slotH));
+    const cosA = Math.cos(halfRad);
+    const sinA = Math.sin(halfRad);
+    const rotScaleW = (cosA + sinA / aspect) / Math.max(0.1, 1 - rx);
+    const rotScaleH = (cosA + sinA * aspect) / Math.max(0.1, 1 - ry);
+    const cropScale = Math.max(1, rotScaleW, rotScaleH);
 
-    const leftEyeTransform = `translate(${(-tx / 2).toFixed(2)}px, ${(-ty / 2).toFixed(2)}px) scale(${cropScale.toFixed(4)})`;
-    const rightEyeTransform = `translate(${(tx / 2).toFixed(2)}px, ${(ty / 2).toFixed(2)}px) scale(${cropScale.toFixed(4)})`;
+    const leftEyeTransform = `translate(${(-tx / 2).toFixed(2)}px, ${(-ty / 2).toFixed(2)}px) rotate(${(-halfRotDeg).toFixed(2)}deg) scale(${cropScale.toFixed(4)})`;
+    const rightEyeTransform = `translate(${(tx / 2).toFixed(2)}px, ${(ty / 2).toFixed(2)}px) rotate(${halfRotDeg.toFixed(2)}deg) scale(${cropScale.toFixed(4)})`;
 
     leftImg.style.transform = assign.leftSlot.isRightEye ? rightEyeTransform : leftEyeTransform;
     rightImg.style.transform = assign.rightSlot.isRightEye ? rightEyeTransform : leftEyeTransform;
@@ -417,11 +435,15 @@
 
     if (Array.isArray(data.created_scenes)) {
       const names = data.created_scenes.map((s) => escapeHtml(s.label)).join(", ");
-      const unpairedMsg =
-        data.unpaired && data.unpaired.length
-          ? ` | Unpaired: ${data.unpaired.map(escapeHtml).join(", ")}`
-          : "";
-      summaryBox.innerHTML = `<strong>Run ${escapeHtml(data.run_id)}:</strong> Created ${data.created_scenes.length} stereo scene(s)${names ? ` (${names})` : ""}${unpairedMsg}.`;
+      const unpairedCount = Array.isArray(data.unpaired_items)
+        ? data.unpaired_items.length
+        : Array.isArray(data.unpaired)
+        ? data.unpaired.length
+        : 0;
+      const unpairedMsg = unpairedCount ? ` | Unpaired queued: ${unpairedCount}` : "";
+      const dupCount = Array.isArray(data.skipped_duplicates) ? data.skipped_duplicates.length : 0;
+      const dupMsg = dupCount ? ` | Skipped duplicate(s): ${dupCount}` : "";
+      summaryBox.innerHTML = `<strong>Run ${escapeHtml(data.run_id)}:</strong> Created ${data.created_scenes.length} stereo scene(s)${names ? ` (${names})` : ""}${unpairedMsg}${dupMsg}.`;
       summaryBox.classList.remove("hidden");
       goBtn.classList.toggle("hidden", data.created_scenes.length === 0);
     } else if (data.scene) {
@@ -467,8 +489,9 @@
       renderUploadTrace(data);
       setBulkFiles([]);
       $("bulkFileInput").value = "";
-      status.textContent = `Done (${data.created_scenes.length} scene(s) added)`;
-      await loadScenes();
+      const dupCount = Array.isArray(data.skipped_duplicates) ? data.skipped_duplicates.length : 0;
+      status.textContent = `Done (${data.created_scenes.length} scene(s) added${dupCount ? `, ${dupCount} duplicate(s) skipped` : ""})`;
+      await Promise.all([loadScenes(), refreshUnpaired()]);
     } catch (err) {
       status.textContent = `Error: ${err.message}`;
     } finally {
@@ -478,16 +501,23 @@
 
   function setSequentialFile(side, file) {
     if (!file) return;
+    const objectUrl = URL.createObjectURL(file);
     if (side === "left") {
+      if (state.seqLeftPreviewUrl) {
+        URL.revokeObjectURL(state.seqLeftPreviewUrl);
+      }
+      state.seqLeftPreviewUrl = objectUrl;
       state.seqLeftFile = file;
       $("seqLeftName").textContent = file.name;
-      const box = $("seqLeftPreviewBox");
-      box.innerHTML = `<img src="${URL.createObjectURL(file)}" alt="Left preview" />`;
+      $("seqLeftPreviewBox").innerHTML = `<img src="${objectUrl}" alt="Left preview" />`;
     } else {
+      if (state.seqRightPreviewUrl) {
+        URL.revokeObjectURL(state.seqRightPreviewUrl);
+      }
+      state.seqRightPreviewUrl = objectUrl;
       state.seqRightFile = file;
       $("seqRightName").textContent = file.name;
-      const box = $("seqRightPreviewBox");
-      box.innerHTML = `<img src="${URL.createObjectURL(file)}" alt="Right preview" />`;
+      $("seqRightPreviewBox").innerHTML = `<img src="${objectUrl}" alt="Right preview" />`;
     }
     $("runSeqUploadBtn").disabled = !(state.seqLeftFile && state.seqRightFile);
   }
@@ -509,7 +539,15 @@
       renderUploadTrace(data);
       status.textContent = `Saved '${data.scene.label}'`;
 
-      // Reset sequential form
+      // Reset sequential form & release preview object URLs
+      if (state.seqLeftPreviewUrl) {
+        URL.revokeObjectURL(state.seqLeftPreviewUrl);
+        state.seqLeftPreviewUrl = null;
+      }
+      if (state.seqRightPreviewUrl) {
+        URL.revokeObjectURL(state.seqRightPreviewUrl);
+        state.seqRightPreviewUrl = null;
+      }
       state.seqLeftFile = null;
       state.seqRightFile = null;
       $("seqLeftInput").value = "";
@@ -528,42 +566,130 @@
     }
   }
 
-  async function refreshImagedump() {
-    const listEl = $("imagedumpList");
+  function updateUnpairedActionButtons() {
+    $("pairSelectedBtn").disabled = state.unpairedSelectedIds.length !== 2;
+    $("reprocessUnpairedBtn").disabled = state.unpairedItems.length < 2;
+  }
+
+  function renderUnpairedQueue() {
+    const listEl = $("unpairedList");
+    const badgeEl = $("unpairedCountBadge");
+    badgeEl.textContent = String(state.unpairedItems.length);
+    updateUnpairedActionButtons();
+
+    if (!state.unpairedItems.length) {
+      listEl.innerHTML = `<li class="muted">No unpaired images waiting in queue.</li>`;
+      return;
+    }
+
+    listEl.innerHTML = "";
+    state.unpairedItems.forEach((item) => {
+      const selIdx = state.unpairedSelectedIds.indexOf(item.id);
+      const li = document.createElement("li");
+      li.className = "unpaired-item";
+      if (selIdx === 0) li.classList.add("is-selected-left");
+      else if (selIdx === 1) li.classList.add("is-selected-right");
+
+      const takenLabel = item.taken_at ? formatExifTime(item.taken_at) : "no EXIF time";
+      const dimLabel = item.width && item.height ? `${item.width}×${item.height}` : "";
+      const badgeText = selIdx === 0 ? "L" : selIdx === 1 ? "R" : "";
+
+      li.innerHTML = `
+        <img class="unpaired-thumb" src="${escapeHtml(item.url)}" alt="${escapeHtml(item.original_name)}" loading="lazy" decoding="async" />
+        <div class="unpaired-meta">
+          <strong>${escapeHtml(item.original_name)}</strong>
+          <span>${escapeHtml([dimLabel, takenLabel].filter(Boolean).join(" · "))}</span>
+        </div>
+        ${badgeText ? `<span class="unpaired-sel-badge ${selIdx === 0 ? "is-left" : "is-right"}">${badgeText}</span>` : ""}
+        <button type="button" class="unpaired-del-btn" title="Remove unpaired image" aria-label="Delete ${escapeHtml(item.original_name)}">×</button>
+      `;
+
+      li.addEventListener("click", (e) => {
+        if (e.target.closest(".unpaired-del-btn")) return;
+        const idx = state.unpairedSelectedIds.indexOf(item.id);
+        if (idx !== -1) {
+          state.unpairedSelectedIds.splice(idx, 1);
+        } else {
+          if (state.unpairedSelectedIds.length >= 2) {
+            state.unpairedSelectedIds.shift();
+          }
+          state.unpairedSelectedIds.push(item.id);
+        }
+        renderUnpairedQueue();
+      });
+
+      li.querySelector(".unpaired-del-btn").addEventListener("click", async (e) => {
+        e.stopPropagation();
+        await deleteUnpairedItem(item.id);
+      });
+
+      listEl.appendChild(li);
+    });
+  }
+
+  async function refreshUnpaired() {
+    const listEl = $("unpairedList");
     try {
-      const data = await apiFetch("/api/imagedump");
-      const files = data.files || [];
-      if (!files.length) {
-        listEl.innerHTML = `<li class="muted">No images found in imagedump/.</li>`;
-        $("importDumpBtn").disabled = true;
-        return;
-      }
-      $("importDumpBtn").disabled = false;
-      listEl.innerHTML = files
-        .map(
-          (f) =>
-            `<li class="dump-file-item"><span>${escapeHtml(f.name)}</span><span class="muted">${(f.size_bytes / 1024).toFixed(0)} KB</span></li>`
-        )
-        .join("");
+      const data = await apiFetch("/api/unpaired");
+      state.unpairedItems = data.items || [];
+      const validIds = new Set(state.unpairedItems.map((it) => it.id));
+      state.unpairedSelectedIds = state.unpairedSelectedIds.filter((id) => validIds.has(id));
+      renderUnpairedQueue();
     } catch (err) {
-      listEl.innerHTML = `<li class="muted">Error reading imagedump: ${escapeHtml(err.message)}</li>`;
+      listEl.innerHTML = `<li class="muted">Error reading queue: ${escapeHtml(err.message)}</li>`;
     }
   }
 
-  async function importImagedump() {
-    const btn = $("importDumpBtn");
+  async function pairSelectedUnpaired() {
+    if (state.unpairedSelectedIds.length !== 2) return;
+    const [leftId, rightId] = state.unpairedSelectedIds;
+    const btn = $("pairSelectedBtn");
     const status = $("uploadStatusMsg");
     btn.disabled = true;
-    status.textContent = "Processing imagedump/ with OpenCV & Pillow...";
+    status.textContent = "Pairing selected Left + Right images...";
     try {
-      const data = await apiFetch("/api/upload/import-dump", { method: "POST" });
+      const data = await apiFetch("/api/unpaired/pair", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ left_id: leftId, right_id: rightId }),
+      });
+      state.unpairedSelectedIds = [];
       renderUploadTrace(data);
-      status.textContent = `Imported ${data.created_scenes.length} scene(s) from imagedump/`;
-      await loadScenes();
+      status.textContent = `Paired into '${data.scene.label}'`;
+      await Promise.all([loadScenes(), refreshUnpaired()]);
     } catch (err) {
       status.textContent = `Error: ${err.message}`;
     } finally {
-      btn.disabled = false;
+      updateUnpairedActionButtons();
+    }
+  }
+
+  async function reprocessUnpaired() {
+    if (state.unpairedItems.length < 2) return;
+    const btn = $("reprocessUnpairedBtn");
+    const status = $("uploadStatusMsg");
+    btn.disabled = true;
+    status.textContent = "Re-running auto-match on unpaired queue...";
+    try {
+      const data = await apiFetch("/api/unpaired/reprocess", { method: "POST" });
+      state.unpairedSelectedIds = [];
+      renderUploadTrace(data);
+      status.textContent = `Auto-match created ${data.created_scenes.length} scene(s)`;
+      await Promise.all([loadScenes(), refreshUnpaired()]);
+    } catch (err) {
+      status.textContent = `Error: ${err.message}`;
+    } finally {
+      updateUnpairedActionButtons();
+    }
+  }
+
+  async function deleteUnpairedItem(itemId) {
+    try {
+      await apiFetch(`/api/unpaired/${itemId}`, { method: "DELETE" });
+      state.unpairedSelectedIds = state.unpairedSelectedIds.filter((id) => id !== itemId);
+      await refreshUnpaired();
+    } catch (err) {
+      $("uploadStatusMsg").textContent = `Error: ${err.message}`;
     }
   }
 
@@ -593,7 +719,7 @@
           body: JSON.stringify(payload),
         });
         const idx = state.scenes.findIndex((s) => s.id === sceneId);
-        if (idx !== -1) state.scenes[idx] = res.scene;
+        if (idx !== -1) Object.assign(state.scenes[idx], res.scene);
         if (badgeEl) badgeEl.textContent = "Saved";
       } catch (err) {
         if (badgeEl) badgeEl.textContent = `Save error: ${err.message}`;
@@ -630,14 +756,19 @@
 
     const ox = Number(scene.offset_x) || 0;
     const oy = Number(scene.offset_y) || 0;
+    const rot = Number(scene.rotation_deg) || 0;
     const sliderX = card.querySelector('input[data-axis="x"]');
     const sliderY = card.querySelector('input[data-axis="y"]');
+    const sliderRot = card.querySelector('input[data-axis="rot"]');
     const readoutX = card.querySelector('[data-readout="x"]');
     const readoutY = card.querySelector('[data-readout="y"]');
+    const readoutRot = card.querySelector('[data-readout="rot"]');
     if (sliderX) sliderX.value = String(ox);
     if (sliderY) sliderY.value = String(oy);
+    if (sliderRot) sliderRot.value = String(rot);
     if (readoutX) readoutX.textContent = formatSignedPx(ox);
     if (readoutY) readoutY.textContent = formatSignedPx(oy);
+    if (readoutRot) readoutRot.textContent = formatSignedDeg(rot);
 
     const saveBadge = card.querySelector('[data-role="save-badge"]');
     if (saveBadge && statusText !== null) {
@@ -695,15 +826,11 @@
     return { simTooltip, dtTooltip, lrTooltip };
   }
 
-  function renderGallery() {
-    const scrollX = window.scrollX;
-    const scrollY = window.scrollY;
-    const listEl = $("galleryList");
-    const emptyEl = $("galleryEmptyState");
-    const query = ($("gallerySearchInput").value || "").trim().toLowerCase();
-
-    const filtered = state.scenes.filter((s) => {
-      if (!query) return true;
+  function getFilteredScenes() {
+    const inputEl = $("gallerySearchInput");
+    const query = (inputEl ? inputEl.value : "").trim().toLowerCase();
+    if (!query) return state.scenes;
+    return state.scenes.filter((s) => {
       return (
         (s.label || "").toLowerCase().includes(query) ||
         (s.caption || "").toLowerCase().includes(query) ||
@@ -711,6 +838,15 @@
         (s.right_original_name || "").toLowerCase().includes(query)
       );
     });
+  }
+
+  function renderGallery() {
+    const scrollX = window.scrollX;
+    const scrollY = window.scrollY;
+    const listEl = $("galleryList");
+    const emptyEl = $("galleryEmptyState");
+    const query = ($("gallerySearchInput").value || "").trim().toLowerCase();
+    const filtered = getFilteredScenes();
 
     if (state.scenes.length === 0) {
       emptyEl.classList.remove("hidden");
@@ -768,14 +904,14 @@
         <div class="stereo-viewport">
           <div class="stereo-slot ${isPortrait ? "is-portrait" : ""}" style="${slotAspectStyle}">
             <span class="eye-badge ${assign.leftSlot.eye === "L" ? "eye-left" : "eye-right"}">${assign.leftSlot.eye}</span>
-            <img src="${escapeHtml(assign.leftSlot.url)}" alt="${escapeHtml(scene.label)} (${assign.leftSlot.eye})" draggable="false" />
+            <img src="${escapeHtml(assign.leftSlot.url)}" alt="${escapeHtml(scene.label)} (${assign.leftSlot.eye})" draggable="false" loading="lazy" decoding="async" />
             <span class="slot-filename">${escapeHtml(assign.leftSlot.name)}</span>
             <span class="slot-exif-time">${escapeHtml(formatExifTime(assign.leftSlot.takenAt))}</span>
             <div class="align-guide-line"></div>
           </div>
           <div class="stereo-slot ${isPortrait ? "is-portrait" : ""}" style="${slotAspectStyle}">
             <span class="eye-badge ${assign.rightSlot.eye === "L" ? "eye-left" : "eye-right"}">${assign.rightSlot.eye}</span>
-            <img src="${escapeHtml(assign.rightSlot.url)}" alt="${escapeHtml(scene.label)} (${assign.rightSlot.eye})" draggable="false" />
+            <img src="${escapeHtml(assign.rightSlot.url)}" alt="${escapeHtml(scene.label)} (${assign.rightSlot.eye})" draggable="false" loading="lazy" decoding="async" />
             <span class="slot-filename">${escapeHtml(assign.rightSlot.name)}</span>
             <span class="slot-exif-time">${escapeHtml(formatExifTime(assign.rightSlot.takenAt))}</span>
             <div class="align-guide-line"></div>
@@ -806,6 +942,14 @@
               <input type="range" min="-200" max="200" value="${Number(scene.offset_y) || 0}" data-axis="y" />
               <button type="button" class="btn btn-ghost btn-xs" data-nudge="y:1">+</button>
               <strong class="offset-readout" data-readout="y">${formatSignedPx(scene.offset_y)}</strong>
+            </div>
+
+            <div class="slider-group">
+              <span>Rot (°):</span>
+              <button type="button" class="btn btn-ghost btn-xs" data-nudge="rot:-0.1">−</button>
+              <input type="range" min="-5" max="5" step="0.1" value="${Number(scene.rotation_deg) || 0}" data-axis="rot" />
+              <button type="button" class="btn btn-ghost btn-xs" data-nudge="rot:0.1">+</button>
+              <strong class="offset-readout" data-readout="rot">${formatSignedDeg(scene.rotation_deg)}</strong>
             </div>
           </div>
         </div>
@@ -875,8 +1019,10 @@
       const slots = card.querySelectorAll(".stereo-slot");
       const sliderX = card.querySelector('input[data-axis="x"]');
       const sliderY = card.querySelector('input[data-axis="y"]');
+      const sliderRot = card.querySelector('input[data-axis="rot"]');
       const readoutX = card.querySelector('[data-readout="x"]');
       const readoutY = card.querySelector('[data-readout="y"]');
+      const readoutRot = card.querySelector('[data-readout="rot"]');
 
       labelInput.addEventListener("change", () => {
         const val = labelInput.value.trim();
@@ -894,6 +1040,15 @@
       });
 
       function updateAxis(axis, nextVal) {
+        if (axis === "rot") {
+          const rounded = Math.round(Math.max(-5, Math.min(5, Number(nextVal) || 0)) * 10) / 10;
+          scene.rotation_deg = rounded;
+          sliderRot.value = String(rounded);
+          readoutRot.textContent = formatSignedDeg(rounded);
+          scheduleScenePatch(scene.id, { rotation_deg: rounded }, saveBadge);
+          applyAlignmentToPair(slots[0], slots[1], scene);
+          return;
+        }
         const clamped = Math.max(-200, Math.min(200, Number(nextVal) || 0));
         if (axis === "x") {
           scene.offset_x = clamped;
@@ -911,11 +1066,17 @@
 
       sliderX.addEventListener("input", () => updateAxis("x", sliderX.value));
       sliderY.addEventListener("input", () => updateAxis("y", sliderY.value));
+      sliderRot.addEventListener("input", () => updateAxis("rot", sliderRot.value));
 
       card.querySelectorAll("[data-nudge]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const [axis, delta] = btn.dataset.nudge.split(":");
-          const current = axis === "x" ? Number(scene.offset_x) || 0 : Number(scene.offset_y) || 0;
+          const current =
+            axis === "x"
+              ? Number(scene.offset_x) || 0
+              : axis === "y"
+              ? Number(scene.offset_y) || 0
+              : Number(scene.rotation_deg) || 0;
           updateAxis(axis, current + Number(delta));
         });
       });
@@ -945,12 +1106,15 @@
       card.querySelector('[data-action="reset-align"]').addEventListener("click", () => {
         scene.offset_x = 0;
         scene.offset_y = 0;
+        scene.rotation_deg = 0;
         sliderX.value = "0";
         sliderY.value = "0";
+        sliderRot.value = "0";
         readoutX.textContent = formatSignedPx(0);
         readoutY.textContent = formatSignedPx(0);
+        readoutRot.textContent = formatSignedDeg(0);
         applyAlignmentToPair(slots[0], slots[1], scene);
-        scheduleScenePatch(scene.id, { offset_x: 0, offset_y: 0 }, saveBadge);
+        scheduleScenePatch(scene.id, { offset_x: 0, offset_y: 0, rotation_deg: 0 }, saveBadge);
       });
 
       card.querySelector('[data-action="delete"]').addEventListener("click", async () => {
@@ -1047,10 +1211,13 @@
 
     const ox = Number(scene.offset_x) || 0;
     const oy = Number(scene.offset_y) || 0;
+    const rot = Number(scene.rotation_deg) || 0;
     $("fsSliderX").value = String(ox);
     $("fsSliderY").value = String(oy);
+    $("fsSliderRot").value = String(rot);
     $("fsOffsetXVal").textContent = formatSignedPx(ox);
     $("fsOffsetYVal").textContent = formatSignedPx(oy);
+    $("fsRotVal").textContent = formatSignedDeg(rot);
 
     layoutFullscreenSlots(scene);
     requestAnimationFrame(() => {
@@ -1062,17 +1229,25 @@
   function updateFullscreenAxis(axis, val) {
     const scene = state.scenes.find((s) => s.id === state.fsSceneId);
     if (!scene) return;
-    const clamped = Math.max(-200, Math.min(200, Number(val) || 0));
-    if (axis === "x") {
-      scene.offset_x = clamped;
-      $("fsSliderX").value = String(clamped);
-      $("fsOffsetXVal").textContent = formatSignedPx(clamped);
-      scheduleScenePatch(scene.id, { offset_x: clamped }, null);
+    if (axis === "rot") {
+      const rounded = Math.round(Math.max(-5, Math.min(5, Number(val) || 0)) * 10) / 10;
+      scene.rotation_deg = rounded;
+      $("fsSliderRot").value = String(rounded);
+      $("fsRotVal").textContent = formatSignedDeg(rounded);
+      scheduleScenePatch(scene.id, { rotation_deg: rounded }, null);
     } else {
-      scene.offset_y = clamped;
-      $("fsSliderY").value = String(clamped);
-      $("fsOffsetYVal").textContent = formatSignedPx(clamped);
-      scheduleScenePatch(scene.id, { offset_y: clamped }, null);
+      const clamped = Math.max(-200, Math.min(200, Number(val) || 0));
+      if (axis === "x") {
+        scene.offset_x = clamped;
+        $("fsSliderX").value = String(clamped);
+        $("fsOffsetXVal").textContent = formatSignedPx(clamped);
+        scheduleScenePatch(scene.id, { offset_x: clamped }, null);
+      } else {
+        scene.offset_y = clamped;
+        $("fsSliderY").value = String(clamped);
+        $("fsOffsetYVal").textContent = formatSignedPx(clamped);
+        scheduleScenePatch(scene.id, { offset_y: clamped }, null);
+      }
     }
     applyAlignmentToPair($("fsSlotLeft"), $("fsSlotRight"), scene);
     if (!updateSceneCardInPlace(scene)) {
@@ -1081,11 +1256,13 @@
   }
 
   function stepFullscreenScene(delta) {
-    if (!state.scenes.length || state.fsSceneId === null) return;
-    const idx = state.scenes.findIndex((s) => s.id === state.fsSceneId);
-    if (idx === -1) return;
-    const nextIdx = (idx + delta + state.scenes.length) % state.scenes.length;
-    state.fsSceneId = state.scenes[nextIdx].id;
+    const filtered = getFilteredScenes();
+    const pool = filtered.length ? filtered : state.scenes;
+    if (!pool.length || state.fsSceneId === null) return;
+    const idx = pool.findIndex((s) => s.id === state.fsSceneId);
+    const baseIdx = idx === -1 ? 0 : idx;
+    const nextIdx = (baseIdx + delta + pool.length) % pool.length;
+    state.fsSceneId = pool[nextIdx].id;
     renderFullscreenScene();
   }
 
@@ -1097,6 +1274,7 @@
     $("cfgViewingMode").value = state.viewingMode;
     $("cfgTimeWeight").value = s.time_priority_weight;
     $("cfgMaxTimeWindow").value = s.max_time_window_sec;
+    $("cfgPairSearchWindow").value = s.pair_search_window_sec || 3600;
     $("cfgMinVisual").value = s.min_visual_similarity;
     $("cfgRefWidth").value = s.reference_width_px;
     $("cfgAnimationsEnabled").checked = state.animationsEnabled;
@@ -1120,6 +1298,7 @@
         viewing_mode: $("cfgViewingMode").value,
         time_priority_weight: Number($("cfgTimeWeight").value),
         max_time_window_sec: Number($("cfgMaxTimeWindow").value),
+        pair_search_window_sec: Number($("cfgPairSearchWindow").value),
         min_visual_similarity: Number($("cfgMinVisual").value),
         reference_width_px: Number($("cfgRefWidth").value),
         animations_enabled: Boolean($("cfgAnimationsEnabled").checked),
@@ -1250,8 +1429,9 @@
     wireSeqSlot("seqRightSlot", "seqRightInput", "right");
     $("runSeqUploadBtn").addEventListener("click", submitSequentialUpload);
 
-    $("refreshDumpBtn").addEventListener("click", refreshImagedump);
-    $("importDumpBtn").addEventListener("click", importImagedump);
+    $("refreshUnpairedBtn").addEventListener("click", refreshUnpaired);
+    $("pairSelectedBtn").addEventListener("click", pairSelectedUnpaired);
+    $("reprocessUnpairedBtn").addEventListener("click", reprocessUnpaired);
     $("goToGalleryBtn").addEventListener("click", () => switchTab("gallery"));
     $("emptyGoUploadBtn").addEventListener("click", () => switchTab("upload"));
 
@@ -1267,9 +1447,11 @@
     $("pairGapSlider").addEventListener("input", (e) => setPairGap(e.target.value));
     $("fsGapSlider").addEventListener("input", (e) => setPairGap(e.target.value));
     $("galleryFullscreenBtn").addEventListener("click", () => {
-      if (!state.scenes.length) return;
+      const filtered = getFilteredScenes();
+      const pool = filtered.length ? filtered : state.scenes;
+      if (!pool.length) return;
       const cards = Array.from(document.querySelectorAll(".scene-card"));
-      let targetId = state.scenes[0].id;
+      let targetId = pool[0].id;
       if (cards.length) {
         const midY = window.innerHeight / 2;
         let bestDist = Infinity;
@@ -1362,6 +1544,7 @@
     });
     $("fsSliderX").addEventListener("input", (e) => updateFullscreenAxis("x", e.target.value));
     $("fsSliderY").addEventListener("input", (e) => updateFullscreenAxis("y", e.target.value));
+    $("fsSliderRot").addEventListener("input", (e) => updateFullscreenAxis("rot", e.target.value));
     $("fsDecXBtn").addEventListener("click", () =>
       updateFullscreenAxis("x", Number($("fsSliderX").value) - 1)
     );
@@ -1374,12 +1557,19 @@
     $("fsIncYBtn").addEventListener("click", () =>
       updateFullscreenAxis("y", Number($("fsSliderY").value) + 1)
     );
+    $("fsDecRotBtn").addEventListener("click", () =>
+      updateFullscreenAxis("rot", Number($("fsSliderRot").value) - 0.1)
+    );
+    $("fsIncRotBtn").addEventListener("click", () =>
+      updateFullscreenAxis("rot", Number($("fsSliderRot").value) + 0.1)
+    );
     $("fsResetAlignBtn").addEventListener("click", () => {
       const scene = state.scenes.find((s) => s.id === state.fsSceneId);
       if (!scene) return;
       scene.offset_x = 0;
       scene.offset_y = 0;
-      scheduleScenePatch(scene.id, { offset_x: 0, offset_y: 0 }, null);
+      scene.rotation_deg = 0;
+      scheduleScenePatch(scene.id, { offset_x: 0, offset_y: 0, rotation_deg: 0 }, null);
       renderFullscreenScene();
       if (!updateSceneCardInPlace(scene, "Reset")) {
         renderGallery();
@@ -1444,7 +1634,7 @@
     applyOverlayVisibility();
     applyAnimationsSetting();
     syncGuidesUI();
-    refreshImagedump();
+    refreshUnpaired();
     loadSettingsForm();
     await loadScenes();
     setActiveTab(state.scenes.length > 0 ? "gallery" : "upload", { reload: false });
