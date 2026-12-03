@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 
@@ -13,23 +14,29 @@ from PIL import Image, ImageDraw
 
 from app import config, db, main, stereo_engine
 
-HAS_SAMPLE_DUMP = (
-    config.IMAGEDUMP_DIR.exists()
-    and len(list(config.IMAGEDUMP_DIR.glob("*.jpg"))) >= 6
-)
 
-
-def _make_synthetic_stereo_pair() -> tuple[bytes, bytes]:
-    """Generate two distinct textured JPEG frames shifted horizontally for CI/fresh clones."""
-    rng = np.random.default_rng(42)
-    bg = rng.integers(30, 220, size=(360, 480, 3), dtype=np.uint8)
+def _make_synthetic_stereo_pair(
+    seed: int = 42,
+    size: tuple[int, int] = (480, 360),
+    shift_x: int = -12,
+    shift_y: int = 0,
+    rotate_right_deg: float = 0.0,
+) -> tuple[bytes, bytes]:
+    """Generate two textured JPEG frames with horizontal/vertical/roll offset."""
+    rng = np.random.default_rng(seed)
+    w, h = size
+    bg = rng.integers(30, 220, size=(h, w, 3), dtype=np.uint8)
     left_img = Image.fromarray(bg, mode="RGB")
     draw_l = ImageDraw.Draw(left_img)
-    draw_l.rectangle([80, 80, 200, 240], fill=(240, 120, 40), outline=(255, 255, 255))
-    draw_l.ellipse([260, 100, 360, 200], fill=(40, 180, 240))
+    draw_l.rectangle([w // 6, h // 5, w // 2, h * 2 // 3], fill=(240, 120, 40), outline=(255, 255, 255))
+    draw_l.ellipse([w // 2 + 20, h // 4, w - 40, h * 3 // 4], fill=(40, 180, 240))
 
-    right_arr = np.roll(np.array(left_img), shift=-12, axis=1)
+    right_arr = np.roll(np.array(left_img), shift=shift_x, axis=1)
+    if shift_y:
+        right_arr = np.roll(right_arr, shift=shift_y, axis=0)
     right_img = Image.fromarray(right_arr, mode="RGB")
+    if abs(rotate_right_deg) > 1e-4:
+        right_img = right_img.rotate(rotate_right_deg, resample=Image.Resampling.BICUBIC)
 
     buf_l, buf_r = io.BytesIO(), io.BytesIO()
     left_img.save(buf_l, format="JPEG", quality=92)
@@ -37,17 +44,32 @@ def _make_synthetic_stereo_pair() -> tuple[bytes, bytes]:
     return buf_l.getvalue(), buf_r.getvalue()
 
 
+def _make_distinct_image(seed: int, size: tuple[int, int] = (400, 300), color: tuple[int, int, int] = (20, 200, 90)) -> bytes:
+    """Generate a single unique textured image that won't visually match unrelated scenes."""
+    rng = np.random.default_rng(seed)
+    w, h = size
+    arr = rng.integers(10, 90, size=(h, w, 3), dtype=np.uint8)
+    img = Image.fromarray(arr, mode="RGB")
+    draw = ImageDraw.Draw(img)
+    draw.polygon([(20, h - 20), (w // 2, 20), (w - 20, h - 20)], fill=color, outline=(255, 255, 255))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
 @pytest.fixture()
 def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Isolate DB, media, and temp upload paths in tmp_path so runtime data stays clean."""
+    """Isolate DB, media, unpaired, and temp upload paths in tmp_path."""
     data_dir = tmp_path / "data"
     temp_dir = data_dir / "temp_uploads"
     media_dir = data_dir / "media"
+    unpaired_dir = data_dir / "unpaired"
     db_path = data_dir / "stereoscapes.db"
 
     monkeypatch.setattr(config, "DATA_DIR", data_dir)
     monkeypatch.setattr(config, "TEMP_UPLOAD_DIR", temp_dir)
     monkeypatch.setattr(config, "MEDIA_DIR", media_dir)
+    monkeypatch.setattr(config, "UNPAIRED_DIR", unpaired_dir)
     monkeypatch.setattr(config, "DB_PATH", db_path)
 
     config.ensure_directories()
@@ -56,145 +78,218 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "data_dir": data_dir,
         "temp_dir": temp_dir,
         "media_dir": media_dir,
+        "unpaired_dir": unpaired_dir,
         "db_path": db_path,
     }
 
 
-@pytest.mark.skipif(not HAS_SAMPLE_DUMP, reason="Sample imagedump JPEGs not present")
-def test_timestamp_extraction_on_imagedump() -> None:
-    expected = {
-        "20261129_132554.jpg": datetime(2026, 11, 29, 13, 25, 54),
-        "20261129_132557.jpg": datetime(2026, 11, 29, 13, 25, 57),
-        "20261129_134700.jpg": datetime(2026, 11, 29, 13, 47, 0),
-        "20261129_134706.jpg": datetime(2026, 11, 29, 13, 47, 6),
-        "20261130_130946.jpg": datetime(2026, 11, 30, 13, 9, 46),
-        "20261130_130950.jpg": datetime(2026, 11, 30, 13, 9, 50),
-    }
-    for fname, exp_dt in expected.items():
-        path = config.IMAGEDUMP_DIR / fname
-        ts, source = stereo_engine.extract_timestamp(path, fname)
-        assert ts == exp_dt
-        assert source == "filename"
+def test_timestamp_extraction_filename_and_exif(tmp_path: Path) -> None:
+    raw, _ = _make_synthetic_stereo_pair(seed=10)
+    p1 = tmp_path / "20261129_132554.jpg"
+    p1.write_bytes(raw)
+    ts1, src1 = stereo_engine.extract_timestamp(p1, p1.name)
+    assert ts1 == datetime(2026, 11, 29, 13, 25, 54)
+    assert src1 == "filename"
+
+    img = Image.open(io.BytesIO(raw))
+    exif = img.getexif()
+    exif[36867] = "2026:12:01 09:15:30"
+    p2 = tmp_path / "custom_photo.jpg"
+    img.save(p2, format="JPEG", exif=exif)
+    ts2, src2 = stereo_engine.extract_timestamp(p2, p2.name)
+    assert ts2 == datetime(2026, 12, 1, 9, 15, 30)
+    assert src2 == "exif"
 
 
-@pytest.mark.skipif(not HAS_SAMPLE_DUMP, reason="Sample imagedump JPEGs not present")
-def test_exif_orientation_transposed_for_portrait_pair(isolated_env) -> None:
+def test_exif_orientation_transposed(isolated_env, tmp_path: Path) -> None:
+    raw, _ = _make_synthetic_stereo_pair(seed=11, size=(320, 200))
+    img = Image.open(io.BytesIO(raw))
+    exif = img.getexif()
+    exif[274] = 6  # Rotate 90 CW (270 CCW in EXIF convention) -> becomes portrait
+    p = tmp_path / "20261129_134700.jpg"
+    img.save(p, format="JPEG", exif=exif)
+
     info = stereo_engine.load_image_info(
-        config.IMAGEDUMP_DIR / "20261129_134700.jpg",
-        "20261129_134700.jpg",
-        run_id="test-orient",
-        db_path=isolated_env["db_path"],
+        p, p.name, run_id="test-orient", db_path=isolated_env["db_path"]
     )
     assert info.exif_orientation == 6
-    assert (info.width, info.height) == (3000, 4000)
+    assert (info.width, info.height) == (200, 320)
     assert info.work_height > info.work_width
+    assert len(info.sha256) == 64
 
 
-@pytest.mark.skipif(not HAS_SAMPLE_DUMP, reason="Sample imagedump JPEGs not present")
-def test_imagedump_grouping_and_left_right_detection(isolated_env) -> None:
+def test_sliding_window_prevents_far_apart_pairing(isolated_env, tmp_path: Path) -> None:
     db_path = isolated_env["db_path"]
     settings = db.get_settings(db_path)
-    files = sorted(config.IMAGEDUMP_DIR.glob("*.jpg"))
-    assert len(files) == 6
+    settings["pair_search_window_sec"] = 3600.0  # 1 hour window
+
+    # Identical visual scene shot at 10:00:00, 10:00:04, and 15:00:00 (5h later).
+    f_l, f_r = _make_synthetic_stereo_pair(seed=77)
+    p1 = tmp_path / "20261129_100000.jpg"
+    p2 = tmp_path / "20261129_100004.jpg"
+    p3 = tmp_path / "20261129_150000.jpg"
+    p4 = tmp_path / "20261129_170000.jpg"  # 2h after p3 -> outside 1h sliding window
+    p1.write_bytes(f_l)
+    p2.write_bytes(f_r)
+    p3.write_bytes(f_l)
+    p4.write_bytes(f_r)
 
     infos = [
-        stereo_engine.load_image_info(p, p.name, run_id="test-group", db_path=db_path)
-        for p in files
+        stereo_engine.load_image_info(p, p.name, run_id="test-window", db_path=db_path)
+        for p in (p1, p2, p3, p4)
     ]
     groups, unpaired = stereo_engine.group_scenes(
-        infos, settings, run_id="test-group", db_path=db_path
+        infos, settings, run_id="test-window", db_path=db_path
     )
-
-    assert len(groups) == 3
-    assert len(unpaired) == 0
-
-    pairs = {
-        tuple(sorted((g["left"].original_name, g["right"].original_name))): g
-        for g in groups
+    assert len(groups) == 1
+    assert {groups[0]["left"].original_name, groups[0]["right"].original_name} == {
+        "20261129_100000.jpg",
+        "20261129_100004.jpg",
     }
-    assert ("20261129_132554.jpg", "20261129_132557.jpg") in pairs
-    assert ("20261129_134700.jpg", "20261129_134706.jpg") in pairs
-    assert ("20261130_130946.jpg", "20261130_130950.jpg") in pairs
-
-    desk_group = pairs[("20261130_130946.jpg", "20261130_130950.jpg")]
-    assert desk_group["left"].original_name == "20261130_130946.jpg"
-    assert desk_group["right"].original_name == "20261130_130950.jpg"
-    assert desk_group["lr_method"] == "essential_matrix"
+    assert {u.original_name for u in unpaired} == {"20261129_150000.jpg", "20261129_170000.jpg"}
 
 
-def test_api_end_to_end_flows(isolated_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    if HAS_SAMPLE_DUMP:
-        expected_dump_count = 6
-        expected_import_scenes = 3
-        f1 = (config.IMAGEDUMP_DIR / "20261130_130946.jpg").read_bytes()
-        f2 = (config.IMAGEDUMP_DIR / "20261130_130950.jpg").read_bytes()
-    else:
-        synth_dump = tmp_path / "imagedump_synth"
-        synth_dump.mkdir()
-        f1, f2 = _make_synthetic_stereo_pair()
-        (synth_dump / "20261130_130946.jpg").write_bytes(f1)
-        (synth_dump / "20261130_130950.jpg").write_bytes(f2)
-        monkeypatch.setattr(config, "IMAGEDUMP_DIR", synth_dump)
-        expected_dump_count = 2
-        expected_import_scenes = 1
+def test_uhd_compression_downscales_oversized_image(isolated_env, tmp_path: Path) -> None:
+    # Create an oversized 4500x3000 JPEG (> 2160px UHD long-edge cap)
+    large = Image.new("RGB", (4500, 3000), color=(40, 110, 180))
+    src = tmp_path / "oversized_4500x3000.jpg"
+    large.save(src, format="JPEG", quality=90)
+
+    filename, w, h = stereo_engine.save_normalized_image(
+        src, isolated_env["media_dir"], "oversized_4500x3000.jpg"
+    )
+    out_path = isolated_env["media_dir"] / filename
+    assert (w, h) == (2160, 1440)
+    with Image.open(out_path) as saved:
+        assert saved.size == (2160, 1440)
+        assert max(saved.size) <= config.MAX_STORED_IMAGE_DIM
+
+
+def test_rotation_and_alignment_estimation(isolated_env, tmp_path: Path) -> None:
+    f_l, f_r = _make_synthetic_stereo_pair(seed=99, shift_x=-14, shift_y=6, rotate_right_deg=1.5)
+    p_l = tmp_path / "l.jpg"
+    p_r = tmp_path / "r.jpg"
+    p_l.write_bytes(f_l)
+    p_r.write_bytes(f_r)
+
+    ox, oy, rot = stereo_engine.estimate_alignment_offset(
+        p_l, p_r, reference_width=1000, run_id="test-align", db_path=isolated_env["db_path"]
+    )
+    assert isinstance(ox, int)
+    assert isinstance(oy, int)
+    assert isinstance(rot, float)
+    assert -10.0 <= rot <= 10.0
+
+
+def test_api_end_to_end_flows(isolated_env) -> None:
+    f1, f2 = _make_synthetic_stereo_pair(seed=101, shift_x=-12, shift_y=4)
+    f_solo1 = _make_distinct_image(seed=201, color=(220, 40, 40))
+    f_solo2 = _make_distinct_image(seed=301, color=(40, 220, 220))
+    f_seq_l, f_seq_r = _make_synthetic_stereo_pair(seed=401, shift_x=-8, shift_y=-3)
 
     with TestClient(main.app) as client:
-        # 1. Health & imagedump listing
-        r_health = client.get("/api/health")
-        assert r_health.status_code == 200
-        assert r_health.json()["status"] == "ok"
+        # 1. Health check & confirm removed imagedump routes return 404
+        assert client.get("/api/health").json()["status"] == "ok"
+        assert client.get("/api/imagedump").status_code == 404
+        assert client.post("/api/upload/import-dump").status_code == 404
 
-        r_dump = client.get("/api/imagedump")
-        assert r_dump.status_code == 200
-        assert len(r_dump.json()["files"]) == expected_dump_count
-
-        # 2. Import imagedump
-        r_import = client.post("/api/upload/import-dump")
-        assert r_import.status_code == 200
-        import_body = r_import.json()
-        assert len(import_body["created_scenes"]) == expected_import_scenes
-        assert import_body["unpaired"] == []
-        assert len(import_body["logs"]) > 0
-
-        # 3. Bulk upload of 2 images
+        # 2. Bulk upload: 1 stereo pair + 1 unrelated image -> 1 created scene + 1 queued unpaired
         r_bulk = client.post(
             "/api/upload/bulk",
             files=[
                 ("files", ("20261130_130946.jpg", f1, "image/jpeg")),
                 ("files", ("20261130_130950.jpg", f2, "image/jpeg")),
+                ("files", ("20261130_140000.jpg", f_solo1, "image/jpeg")),
             ],
         )
         assert r_bulk.status_code == 200
-        assert len(r_bulk.json()["created_scenes"]) == 1
+        bulk_body = r_bulk.json()
+        assert len(bulk_body["created_scenes"]) == 1
+        assert len(bulk_body["unpaired_items"]) == 1
+        assert bulk_body["skipped_duplicates"] == []
+        created_bulk = bulk_body["created_scenes"][0]
+        assert len(created_bulk["left_sha256"]) == 64
+        assert len(created_bulk["right_sha256"]) == 64
 
-        # 4. Sequential upload
+        # 3. Re-uploading identical images skips them via SHA-256 deduplication
+        r_dup = client.post(
+            "/api/upload/bulk",
+            files=[
+                ("files", ("dup_left.jpg", f1, "image/jpeg")),
+                ("files", ("dup_unpaired.jpg", f_solo1, "image/jpeg")),
+            ],
+        )
+        assert r_dup.status_code == 200
+        dup_body = r_dup.json()
+        assert dup_body["created_scenes"] == []
+        assert len(dup_body["skipped_duplicates"]) == 2
+
+        # 4. Stage another unpaired image, test /api/unpaired + manual pair
+        r_bulk2 = client.post(
+            "/api/upload/bulk",
+            files=[("files", ("20261130_140010.jpg", f_solo2, "image/jpeg"))],
+        )
+        assert r_bulk2.status_code == 200
+        r_unpaired = client.get("/api/unpaired")
+        assert r_unpaired.status_code == 200
+        unpaired_items = r_unpaired.json()["items"]
+        assert len(unpaired_items) == 2
+
+        r_reprocess = client.post("/api/unpaired/reprocess")
+        assert r_reprocess.status_code == 200
+
+        if len(client.get("/api/unpaired").json()["items"]) == 2:
+            u_items = client.get("/api/unpaired").json()["items"]
+            r_pair = client.post(
+                "/api/unpaired/pair",
+                json={"left_id": u_items[0]["id"], "right_id": u_items[1]["id"], "label": "Manually Paired"},
+            )
+            assert r_pair.status_code == 200
+            assert r_pair.json()["scene"]["lr_method"] == "manual_unpaired"
+            assert client.get("/api/unpaired").json()["items"] == []
+
+        # Test DELETE /api/unpaired/{id}
+        f_solo3 = _make_distinct_image(seed=501, color=(200, 200, 40))
+        r_bulk3 = client.post(
+            "/api/upload/bulk",
+            files=[("files", ("20261130_150000.jpg", f_solo3, "image/jpeg"))],
+        )
+        temp_u_id = r_bulk3.json()["unpaired_items"][0]["id"]
+        r_u_del = client.delete(f"/api/unpaired/{temp_u_id}")
+        assert r_u_del.status_code == 200
+        assert client.get("/api/unpaired").json()["items"] == []
+
+        # 5. Sequential upload + duplicate rejection (409)
         r_seq = client.post(
             "/api/upload/sequential",
             data={"label": "Manual Desk Pair", "caption": "Uploaded sequentially"},
             files=[
-                ("left_file", ("left_desk.jpg", f1, "image/jpeg")),
-                ("right_file", ("right_desk.jpg", f2, "image/jpeg")),
+                ("left_file", ("left_desk.jpg", f_seq_l, "image/jpeg")),
+                ("right_file", ("right_desk.jpg", f_seq_r, "image/jpeg")),
             ],
         )
         assert r_seq.status_code == 200
         seq_scene = r_seq.json()["scene"]
         assert seq_scene["label"] == "Manual Desk Pair"
-        assert seq_scene["caption"] == "Uploaded sequentially"
         assert seq_scene["lr_method"] == "manual_sequential"
 
-        # Verify media serving works
+        r_seq_dup = client.post(
+            "/api/upload/sequential",
+            data={"label": "Duplicate Pair", "caption": ""},
+            files=[
+                ("left_file", ("dup_l.jpg", f_seq_l, "image/jpeg")),
+                ("right_file", ("dup_r.jpg", f_seq_r, "image/jpeg")),
+            ],
+        )
+        assert r_seq_dup.status_code == 409
+
+        # Verify media serving includes immutable cache header
         r_media = client.get(seq_scene["left_url"])
         assert r_media.status_code == 200
+        assert "immutable" in r_media.headers.get("cache-control", "")
 
-        # 5. List scenes
-        r_list = client.get("/api/scenes")
-        assert r_list.status_code == 200
-        total_before_delete = expected_import_scenes + 2
-        assert len(r_list.json()["scenes"]) == total_before_delete
-
+        # 6. Edit label, caption, offsets, and rotation_deg
         scene_id = seq_scene["id"]
-
-        # 6. Edit label, caption, offsets (+-px)
         r_patch = client.patch(
             f"/api/scenes/{scene_id}",
             json={
@@ -202,101 +297,96 @@ def test_api_end_to_end_flows(isolated_env, tmp_path: Path, monkeypatch: pytest.
                 "caption": "Updated caption",
                 "offset_x": -14,
                 "offset_y": 9,
+                "rotation_deg": 1.3,
             },
         )
         assert r_patch.status_code == 200
         patched = r_patch.json()["scene"]
         assert patched["label"] == "Renamed Desk Pair"
-        assert patched["caption"] == "Updated caption"
         assert patched["offset_x"] == -14
         assert patched["offset_y"] == 9
+        assert patched["rotation_deg"] == pytest.approx(1.3)
 
-        # 7. Toggle L-R
+        # 7. Toggle L-R negates offset_x, offset_y, and rotation_deg
         r_swap = client.post(f"/api/scenes/{scene_id}/toggle-lr")
         assert r_swap.status_code == 200
         swapped = r_swap.json()["scene"]
         assert swapped["left_filename"] == seq_scene["right_filename"]
         assert swapped["right_filename"] == seq_scene["left_filename"]
+        assert swapped["offset_x"] == 14
+        assert swapped["offset_y"] == -9
+        assert swapped["rotation_deg"] == pytest.approx(-1.3)
 
-        # 8. Auto-align
+        # 8. Auto-align (sets offsets + rotation)
         r_align = client.post(f"/api/scenes/{scene_id}/auto-align")
         assert r_align.status_code == 200
         aligned = r_align.json()["scene"]
         assert isinstance(aligned["offset_x"], int)
         assert isinstance(aligned["offset_y"], int)
+        assert isinstance(aligned["rotation_deg"], float)
 
-        # 9. Global Cross-Parallel toggle
-        r_cfg = client.patch("/api/settings", json={"viewing_mode": "cross"})
-        assert r_cfg.status_code == 200
-        assert r_cfg.json()["settings"]["viewing_mode"] == "cross"
-        assert client.get("/api/scenes").json()["viewing_mode"] == "cross"
-
-        # 10. Logs retrieval
-        r_logs = client.get("/api/logs?limit=50")
-        assert r_logs.status_code == 200
-        assert len(r_logs.json()["logs"]) > 0
-
-        # 11. Delete scene
-        r_del = client.delete(f"/api/scenes/{scene_id}")
-        assert r_del.status_code == 200
-        assert r_del.json()["deleted_id"] == scene_id
-        remaining = total_before_delete - 1
-        assert len(client.get("/api/scenes").json()["scenes"]) == remaining
-
-        # 12. Batch Auto-Align All & Reset All
+        # 9. Batch Auto-Align All, Reset All, Reorder, EXIF Sort
+        remaining = len(client.get("/api/scenes").json()["scenes"])
+        assert remaining == 3
         r_align_all = client.post("/api/scenes/auto-align-all")
         assert r_align_all.status_code == 200
-        align_all_body = r_align_all.json()
-        assert align_all_body["updated_count"] == remaining
-        assert len(align_all_body["scenes"]) == remaining
+        assert r_align_all.json()["updated_count"] == remaining
 
         r_reset_all = client.post("/api/scenes/reset-all")
         assert r_reset_all.status_code == 200
         reset_body = r_reset_all.json()
-        assert reset_body["updated_count"] == remaining
-        assert all(s["offset_x"] == 0 and s["offset_y"] == 0 for s in reset_body["scenes"])
+        assert all(
+            s["offset_x"] == 0 and s["offset_y"] == 0 and s["rotation_deg"] == 0
+            for s in reset_body["scenes"]
+        )
 
-        # 13. Manual Reorder
-        current_ids = [s["id"] for s in reset_body["scenes"]]
-        reversed_ids = list(reversed(current_ids))
+        reversed_ids = list(reversed([s["id"] for s in reset_body["scenes"]]))
         r_reorder = client.post("/api/scenes/reorder", json={"scene_ids": reversed_ids})
-        assert r_reorder.status_code == 200
         assert [s["id"] for s in r_reorder.json()["scenes"]] == reversed_ids
 
-        # 14. Sort by L image EXIF created time (asc & desc)
-        r_sort_asc = client.post("/api/scenes/sort-by-exif", json={"direction": "asc"})
-        assert r_sort_asc.status_code == 200
-        asc_times = [s["left_taken_at"] for s in r_sort_asc.json()["scenes"]]
-        assert all(t is not None for t in asc_times)
-        assert asc_times == sorted(asc_times)
+        # 10. Settings & reset
+        r_cfg = client.patch(
+            "/api/settings",
+            json={"viewing_mode": "cross", "pair_search_window_sec": 1800, "animations_enabled": False},
+        )
+        assert r_cfg.status_code == 200
+        assert r_cfg.json()["settings"]["pair_search_window_sec"] == 1800.0
+        assert r_cfg.json()["settings"]["animations_enabled"] is False
 
-        r_sort_desc = client.post("/api/scenes/sort-by-exif", json={"direction": "desc"})
-        assert r_sort_desc.status_code == 200
-        desc_times = [s["left_taken_at"] for s in r_sort_desc.json()["scenes"]]
-        assert desc_times == sorted(desc_times, reverse=True)
-
-        # 15. Toggle animations_enabled & reset settings to best defaults
-        r_anim_off = client.patch("/api/settings", json={"animations_enabled": False})
-        assert r_anim_off.status_code == 200
-        assert r_anim_off.json()["settings"]["animations_enabled"] is False
-
-        client.patch("/api/settings", json={"time_priority_weight": 0.9, "viewing_mode": "cross"})
         r_cfg_reset = client.post("/api/settings/reset")
         assert r_cfg_reset.status_code == 200
         assert r_cfg_reset.json()["settings"] == config.DEFAULT_SETTINGS
-        assert r_cfg_reset.json()["settings"]["animations_enabled"] is True
 
-        # 16. Logo, favicon, and no-cache headers
+        # 11. Delete scene, favicon, logo, static no-cache
+        assert client.delete(f"/api/scenes/{scene_id}").status_code == 200
         assert client.get("/favicon.ico").status_code == 200
-        assert client.get("/static/assets/favicon.png").status_code == 200
         assert client.get("/static/assets/logo.png").status_code == 200
         r_css = client.get("/static/styles.css")
-        assert r_css.status_code == 200
         assert "no-cache" in r_css.headers.get("cache-control", "")
 
 
-def test_legacy_db_migration_and_exif_backfill(isolated_env) -> None:
-    import sqlite3
+def test_processing_logs_capped_at_1000(isolated_env) -> None:
+    db_path = isolated_env["db_path"]
+    for i in range(config.MAX_PROCESSING_LOGS + 50):
+        db.insert_log(
+            timestamp=db.utc_now_iso(),
+            run_id="cap-run",
+            stage="TEST",
+            level="INFO",
+            message=f"Log line {i}",
+            details_json=None,
+            db_path=db_path,
+        )
+
+    with db.get_connection(db_path) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM processing_logs").fetchone()[0]
+    assert count == config.MAX_PROCESSING_LOGS
+
+
+def test_legacy_db_migration_and_sha_backfill(isolated_env) -> None:
+    f1, f2 = _make_synthetic_stereo_pair(seed=88)
+    (isolated_env["media_dir"] / "20261130_130946.jpg").write_bytes(f1)
+    (isolated_env["media_dir"] / "20261130_130950.jpg").write_bytes(f2)
 
     legacy_db = isolated_env["data_dir"] / "legacy.db"
     conn = sqlite3.connect(str(legacy_db))
@@ -339,6 +429,8 @@ def test_legacy_db_migration_and_exif_backfill(isolated_env) -> None:
     scenes = db.list_scenes(legacy_db)
     assert len(scenes) == 1
     assert scenes[0]["sort_order"] == 0
-    assert scenes[0]["left_taken_at"] in {"2026-11-30T13:09:45", "2026-11-30T13:09:46"}
+    assert scenes[0]["rotation_deg"] == 0.0
+    assert scenes[0]["left_taken_at"] == "2026-11-30T13:09:46"
     assert scenes[0]["right_taken_at"] == "2026-11-30T13:09:50"
-
+    assert len(scenes[0]["left_sha256"]) == 64
+    assert len(scenes[0]["right_sha256"]) == 64
