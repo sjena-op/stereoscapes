@@ -576,8 +576,14 @@ select:focus {
 
 /* Gallery Tab */
 .gallery-toolbar {
+  position: sticky;
+  top: var(--topbar-height, 76px);
+  z-index: 40;
   padding: 10px 14px;
   margin-bottom: 18px;
+  background: rgba(20, 24, 33, 0.92);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
 
 .toolbar-row {
@@ -595,9 +601,9 @@ select:focus {
 }
 
 #gallerySearchInput {
-  flex: 1 1 140px;
-  min-width: 120px;
-  max-width: 220px;
+  flex: 1 1 110px;
+  min-width: 96px;
+  max-width: 185px;
   padding: 6px 10px;
   font-size: 0.84rem;
 }
@@ -647,7 +653,37 @@ select:focus {
 }
 
 .gap-control input[type="range"] {
-  width: 68px;
+  width: 80px;
+}
+
+.slider-val-zoom {
+  display: inline-block;
+  width: 38px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.slider-val-gap {
+  display: inline-block;
+  width: 20px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+#masterZoomSlider {
+  width: 108px;
+}
+
+#pairGapSlider {
+  width: 92px;
+}
+
+#fsZoomSlider {
+  width: 145px;
+}
+
+#fsGapSlider {
+  width: 115px;
 }
 
 .empty-state {
@@ -754,6 +790,48 @@ select:focus {
   padding: 3px 9px;
 }
 
+.meta-pill.pill-tip {
+  position: relative;
+  cursor: help;
+  transition: border-color 140ms ease, color 140ms ease;
+}
+
+.meta-pill.pill-tip:hover,
+.meta-pill.pill-tip:focus-visible {
+  border-color: var(--primary);
+  color: var(--text);
+  outline: none;
+}
+
+.meta-pill.pill-tip::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  width: 250px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #0b0e14;
+  border: 1px solid var(--primary);
+  color: var(--text);
+  font-weight: 400;
+  font-size: 0.76rem;
+  line-height: 1.4;
+  white-space: normal;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: 60;
+  transition: opacity 0.14s ease;
+}
+
+.meta-pill.pill-tip:hover::after,
+.meta-pill.pill-tip:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+}
+
 .save-badge {
   font-size: 0.74rem;
   color: #86efac;
@@ -794,6 +872,7 @@ select:focus {
   object-fit: contain;
   display: block;
   user-select: none;
+  transform-origin: center center;
   will-change: transform;
 }
 
@@ -1208,18 +1287,18 @@ body.show-guides .align-guide-line {
 .fs-viewport {
   flex: 1 1 auto;
   min-height: 0;
-  width: calc(var(--pair-zoom, 100) * 1%);
-  margin: 0 auto;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: center;
   gap: var(--pair-gap, 8px);
   padding: 8px 14px;
-  align-items: center;
+  overflow: hidden;
 }
 
 .fs-slot {
-  height: 100%;
-  max-height: calc((100vh - 130px) * var(--pair-zoom, 100) / 100);
+  flex: 0 0 auto;
+  max-height: none;
   aspect-ratio: auto !important;
 }
 

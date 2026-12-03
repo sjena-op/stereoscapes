@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Stereoscapes — Stereo Photo Gallery &amp; Alignment Studio</title>
   <link rel="icon" type="image/png" href="/static/assets/favicon.png?v=5" />
-  <link rel="stylesheet" href="/static/styles.css?v=5" />
+  <link rel="stylesheet" href="/static/styles.css?v=6" />
 </head>
 
 <body>
@@ -18,10 +18,10 @@
     </div>
 
     <nav class="tabs" role="tablist" aria-label="Main Navigation">
-      <button class="tab-btn active" data-tab="upload" role="tab" aria-selected="true">
+      <button class="tab-btn" data-tab="upload" role="tab" aria-selected="false">
         Upload
       </button>
-      <button class="tab-btn" data-tab="gallery" role="tab" aria-selected="false">
+      <button class="tab-btn active" data-tab="gallery" role="tab" aria-selected="true">
         Gallery <span id="galleryCountBadge" class="badge">0</span>
       </button>
       <button class="tab-btn" data-tab="logs" role="tab" aria-selected="false">
@@ -40,7 +40,7 @@
 
   <main class="container">
     <!-- ==================== UPLOAD TAB ==================== -->
-    <section id="tab-upload" class="tab-panel active">
+    <section id="tab-upload" class="tab-panel">
       <div class="upload-grid">
         <div class="panel">
           <div class="panel-header">
@@ -163,7 +163,7 @@
     </section>
 
     <!-- ==================== GALLERY TAB ==================== -->
-    <section id="tab-gallery" class="tab-panel">
+    <section id="tab-gallery" class="tab-panel active">
       <div class="gallery-toolbar panel">
         <div class="toolbar-row">
           <input id="gallerySearchInput" type="search" placeholder="Search scenes..." aria-label="Search scenes" />
@@ -183,11 +183,11 @@
           </div>
           <label class="gap-control"
             title="Master stereo zoom (shrinks pairs for easier cross-eye viewing on large displays)">
-            <span>Zoom <strong id="masterZoomVal">100%</strong></span>
+            <span>Zoom <strong id="masterZoomVal" class="slider-val-zoom">100%</strong></span>
             <input id="masterZoomSlider" type="range" min="25" max="100" value="100" />
           </label>
           <label class="gap-control" title="Space between Left and Right frames">
-            <span>Gap <strong id="pairGapVal">8</strong>px</span>
+            <span>Gap <strong id="pairGapVal" class="slider-val-gap">8</strong>px</span>
             <input id="pairGapSlider" type="range" min="0" max="48" value="8" />
           </label>
           <button type="button" id="sortExifBtn" class="btn btn-secondary btn-sm"
@@ -201,6 +201,10 @@
           <button type="button" id="resetAllBtn" class="btn btn-danger btn-sm"
             title="Reset X/Y alignment to (0, 0) on every scene">
             Reset All
+          </button>
+          <button type="button" id="galleryFullscreenBtn" class="btn btn-primary btn-sm"
+            title="Open Fullscreen stereo viewer for the scene in view">
+            Fullscreen
           </button>
         </div>
       </div>
@@ -355,9 +359,14 @@
           <button type="button" class="btn btn-ghost btn-xs meta-toggle-btn active"
             data-meta-toggle="exif">EXIF</button>
         </div>
-        <label class="gap-control">
-          <span>Zoom: <strong id="fsZoomVal">100%</strong></span>
+        <label class="gap-control"
+          title="Master stereo zoom (shrinks pairs for easier cross-eye viewing on large displays)">
+          <span>Zoom <strong id="fsZoomVal" class="slider-val-zoom">100%</strong></span>
           <input id="fsZoomSlider" type="range" min="25" max="100" value="100" />
+        </label>
+        <label class="gap-control" title="Space between Left and Right frames">
+          <span>Gap <strong id="fsGapVal" class="slider-val-gap">8</strong>px</span>
+          <input id="fsGapSlider" type="range" min="0" max="48" value="8" />
         </label>
         <button type="button" id="fsModeBtn" class="btn btn-secondary btn-sm" title="Switch Parallel / Cross-Eye (C)">
           Parallel
@@ -409,7 +418,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=6"></script>
 </body>
 
 </html>

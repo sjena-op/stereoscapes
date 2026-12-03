@@ -121,8 +121,18 @@
     $("fsZoomSlider").value = String(clamped);
     $("fsZoomVal").textContent = `${clamped}%`;
     if (persist) saveUiPrefs();
+    if (state.fsSceneId !== null) {
+      const fsScene = state.scenes.find((s) => s.id === state.fsSceneId);
+      if (fsScene) layoutFullscreenSlots(fsScene);
+    }
     refreshAllAlignments();
-    requestAnimationFrame(refreshAllAlignments);
+    requestAnimationFrame(() => {
+      if (state.fsSceneId !== null) {
+        const fsScene = state.scenes.find((s) => s.id === state.fsSceneId);
+        if (fsScene) layoutFullscreenSlots(fsScene);
+      }
+      refreshAllAlignments();
+    });
   }
 
   function setPairGap(val, persist = true) {
@@ -131,8 +141,22 @@
     state.pairGap = clamped;
     $("pairGapSlider").value = String(clamped);
     $("pairGapVal").textContent = String(clamped);
+    $("fsGapSlider").value = String(clamped);
+    $("fsGapVal").textContent = String(clamped);
     document.documentElement.style.setProperty("--pair-gap", `${clamped}px`);
     if (persist) saveUiPrefs();
+    if (state.fsSceneId !== null) {
+      const fsScene = state.scenes.find((s) => s.id === state.fsSceneId);
+      if (fsScene) layoutFullscreenSlots(fsScene);
+      refreshAllAlignments();
+    }
+  }
+
+  function syncTopbarHeight() {
+    const topbar = document.querySelector(".topbar");
+    if (topbar) {
+      document.documentElement.style.setProperty("--topbar-height", `${topbar.offsetHeight + 8}px`);
+    }
   }
 
   function toggleGuides() {
@@ -188,7 +212,7 @@
   }
 
   // ---------- Navigation Tabs ----------
-  function switchTab(tabName) {
+  function setActiveTab(tabName, { reload = true } = {}) {
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       const active = btn.dataset.tab === tabName;
       btn.classList.toggle("active", active);
@@ -197,12 +221,19 @@
     document.querySelectorAll(".tab-panel").forEach((panel) => {
       panel.classList.toggle("active", panel.id === `tab-${tabName}`);
     });
-    if (tabName === "gallery") {
-      loadScenes();
-    } else if (tabName === "logs") {
-      loadSettingsForm();
-      loadLogsTable();
+    syncTopbarHeight();
+    if (reload) {
+      if (tabName === "gallery") {
+        loadScenes();
+      } else if (tabName === "logs") {
+        loadSettingsForm();
+        loadLogsTable();
+      }
     }
+  }
+
+  function switchTab(tabName) {
+    setActiveTab(tabName, { reload: true });
   }
 
   // ---------- Viewing Mode (Parallel vs Cross-Eye) ----------
@@ -293,16 +324,57 @@
     const rightImg = rightSlotEl.querySelector("img");
 
     const refW = Math.max(200, state.referenceWidthPx || 1000);
-    const frameW = leftSlotEl.clientWidth || refW;
-    const scale = frameW / refW;
+    const slotW = leftSlotEl.clientWidth || refW;
+    const slotH = leftSlotEl.clientHeight || slotW;
+    const scale = slotW / refW;
 
     const tx = (Number(scene.offset_x) || 0) * scale;
     const ty = (Number(scene.offset_y) || 0) * scale;
-    const shiftTransform = `translate(${tx.toFixed(2)}px, ${ty.toFixed(2)}px)`;
 
-    // Always shift the Right-eye image wrt the Left-eye image
-    leftImg.style.transform = assign.leftSlot.isRightEye ? shiftTransform : "translate(0px, 0px)";
-    rightImg.style.transform = assign.rightSlot.isRightEye ? shiftTransform : "translate(0px, 0px)";
+    // Split shift symmetrically (-tx/2 on L, +tx/2 on R) and scale slightly so
+    // neither frame exposes a black edge and the visual pair gap stays exact in all modes.
+    const rx = Math.min(0.45, Math.abs(tx) / Math.max(1, slotW));
+    const ry = Math.min(0.45, Math.abs(ty) / Math.max(1, slotH));
+    const cropScale = 1 / (1 - Math.max(rx, ry));
+
+    const leftEyeTransform = `translate(${(-tx / 2).toFixed(2)}px, ${(-ty / 2).toFixed(2)}px) scale(${cropScale.toFixed(4)})`;
+    const rightEyeTransform = `translate(${(tx / 2).toFixed(2)}px, ${(ty / 2).toFixed(2)}px) scale(${cropScale.toFixed(4)})`;
+
+    leftImg.style.transform = assign.leftSlot.isRightEye ? rightEyeTransform : leftEyeTransform;
+    rightImg.style.transform = assign.rightSlot.isRightEye ? rightEyeTransform : leftEyeTransform;
+  }
+
+  function layoutFullscreenSlots(scene) {
+    const vp = $("fsViewport");
+    const slotL = $("fsSlotLeft");
+    const slotR = $("fsSlotRight");
+    if (!vp || !slotL || !slotR || !scene) return;
+
+    const rawW = Math.max(0, vp.clientWidth - 28);
+    const rawH = Math.max(0, vp.clientHeight - 16);
+    if (rawW <= 0 || rawH <= 0) return;
+
+    const zoomFrac = Math.max(0.25, Math.min(1.0, (state.masterZoom || 100) / 100));
+    const availW = rawW * zoomFrac;
+    const availH = rawH * zoomFrac;
+    const gap = Math.max(0, Number(state.pairGap) || 0);
+
+    const maxSlotW = Math.max(40, (availW - gap) / 2);
+    const aspect = scene.width > 0 && scene.height > 0 ? scene.width / scene.height : 4 / 3;
+
+    let slotW = maxSlotW;
+    let slotH = slotW / aspect;
+    if (slotH > availH) {
+      slotH = availH;
+      slotW = slotH * aspect;
+    }
+
+    const wPx = `${slotW.toFixed(1)}px`;
+    const hPx = `${slotH.toFixed(1)}px`;
+    slotL.style.width = wPx;
+    slotL.style.height = hPx;
+    slotR.style.width = wPx;
+    slotR.style.height = hPx;
   }
 
   function refreshAllAlignments() {
@@ -318,6 +390,7 @@
     if (state.fsSceneId !== null) {
       const scene = state.scenes.find((s) => s.id === state.fsSceneId);
       if (scene) {
+        layoutFullscreenSlots(scene);
         applyAlignmentToPair($("fsSlotLeft"), $("fsSlotRight"), scene);
       }
     }
@@ -501,6 +574,7 @@
     state.viewingMode = data.viewing_mode || "parallel";
     state.referenceWidthPx = data.reference_width_px || 1000;
     $("galleryCountBadge").textContent = String(state.scenes.length);
+    $("galleryFullscreenBtn").disabled = state.scenes.length === 0;
     updateViewingModeUI();
     renderGallery();
   }
@@ -591,6 +665,36 @@
     }
   }
 
+  function buildMetaTooltips(scene) {
+    const simTooltip =
+      scene.similarity_score !== null && scene.similarity_score !== undefined
+        ? `Combined pair match score (${Number(scene.similarity_score).toFixed(2)}): blends pixel/SIFT visual similarity with capture-time closeness.`
+        : "Uploaded sequentially by hand (L then R); automatic similarity grouping was skipped.";
+
+    const dtTooltip =
+      scene.time_diff_seconds !== null && scene.time_diff_seconds !== undefined
+        ? `Elapsed capture time between Left and Right photos: ${scene.time_diff_seconds} second(s).`
+        : "No filename or EXIF timestamps were available to compute capture time difference.";
+
+    const confPct =
+      scene.lr_confidence !== null && scene.lr_confidence !== undefined
+        ? ` (${Math.round(Number(scene.lr_confidence) * 100)}% confidence)`
+        : "";
+    const methodDescriptions = {
+      essential_matrix: `Essential Matrix 3D pose recovery${confPct}: inferred camera baseline direction from matched keypoints.`,
+      filename_hint: `Filename L/R hint${confPct}: assigned Left/Right from filename markers.`,
+      parallax_y_corr: `Vertical parallax gradient${confPct}: inferred Left/Right from foreground-to-background horizontal shift.`,
+      chronological_fallback: `Chronological fallback${confPct}: assigned earlier capture as Left and later as Right.`,
+      order_fallback: `Upload order fallback${confPct}: geometric pose was ambiguous, kept input order.`,
+      manual_sequential: "Manual sequential upload: Left and Right slots were explicitly chosen by the user.",
+    };
+    const lrTooltip =
+      methodDescriptions[scene.lr_method] ||
+      `Left/Right eye assignment method: ${scene.lr_method || "unknown"}${confPct}.`;
+
+    return { simTooltip, dtTooltip, lrTooltip };
+  }
+
   function renderGallery() {
     const scrollX = window.scrollX;
     const scrollY = window.scrollY;
@@ -642,6 +746,9 @@
           ? `Δt ${scene.time_diff_seconds}s`
           : "Δt n/a";
       const lrText = scene.lr_method ? `${scene.lr_method}` : "L/R";
+      const { simTooltip, dtTooltip, lrTooltip } = buildMetaTooltips(scene);
+      const slotAspectStyle =
+        scene.width > 0 && scene.height > 0 ? `aspect-ratio: ${scene.width} / ${scene.height};` : "";
 
       card.innerHTML = `
         <div class="scene-header">
@@ -650,23 +757,23 @@
             <input type="text" class="scene-caption-input" value="${escapeHtml(scene.caption)}" placeholder="Add caption..." aria-label="Scene caption" />
           </div>
           <div class="scene-meta-pills">
-            <span class="meta-pill">${escapeHtml(simText)}</span>
-            <span class="meta-pill">${escapeHtml(dtText)}</span>
-            <span class="meta-pill">${escapeHtml(lrText)}</span>
+            <span class="meta-pill pill-tip" tabindex="0" data-tooltip="${escapeHtml(simTooltip)}" title="${escapeHtml(simTooltip)}">${escapeHtml(simText)}</span>
+            <span class="meta-pill pill-tip" tabindex="0" data-tooltip="${escapeHtml(dtTooltip)}" title="${escapeHtml(dtTooltip)}">${escapeHtml(dtText)}</span>
+            <span class="meta-pill pill-tip" tabindex="0" data-tooltip="${escapeHtml(lrTooltip)}" title="${escapeHtml(lrTooltip)}">${escapeHtml(lrText)}</span>
             <button type="button" class="scene-drag-handle" title="Drag up or down to reorder scene" aria-label="Drag to reorder scene">⋮⋮</button>
             <span class="save-badge" data-role="save-badge"></span>
           </div>
         </div>
 
         <div class="stereo-viewport">
-          <div class="stereo-slot ${isPortrait ? "is-portrait" : ""}">
+          <div class="stereo-slot ${isPortrait ? "is-portrait" : ""}" style="${slotAspectStyle}">
             <span class="eye-badge ${assign.leftSlot.eye === "L" ? "eye-left" : "eye-right"}">${assign.leftSlot.eye}</span>
             <img src="${escapeHtml(assign.leftSlot.url)}" alt="${escapeHtml(scene.label)} (${assign.leftSlot.eye})" draggable="false" />
             <span class="slot-filename">${escapeHtml(assign.leftSlot.name)}</span>
             <span class="slot-exif-time">${escapeHtml(formatExifTime(assign.leftSlot.takenAt))}</span>
             <div class="align-guide-line"></div>
           </div>
-          <div class="stereo-slot ${isPortrait ? "is-portrait" : ""}">
+          <div class="stereo-slot ${isPortrait ? "is-portrait" : ""}" style="${slotAspectStyle}">
             <span class="eye-badge ${assign.rightSlot.eye === "L" ? "eye-left" : "eye-right"}">${assign.rightSlot.eye}</span>
             <img src="${escapeHtml(assign.rightSlot.url)}" alt="${escapeHtml(scene.label)} (${assign.rightSlot.eye})" draggable="false" />
             <span class="slot-filename">${escapeHtml(assign.rightSlot.name)}</span>
@@ -826,7 +933,7 @@
         try {
           const res = await apiFetch(`/api/scenes/${scene.id}/auto-align`, { method: "POST" });
           const idx = state.scenes.findIndex((s) => s.id === scene.id);
-          if (idx !== -1) state.scenes[idx] = res.scene;
+          if (idx !== -1) Object.assign(state.scenes[idx], res.scene);
           if (!updateSceneCardInPlace(res.scene, "Auto-aligned")) {
             renderGallery();
           }
@@ -852,6 +959,7 @@
           await apiFetch(`/api/scenes/${scene.id}`, { method: "DELETE" });
           state.scenes = state.scenes.filter((s) => s.id !== scene.id);
           $("galleryCountBadge").textContent = String(state.scenes.length);
+          $("galleryFullscreenBtn").disabled = state.scenes.length === 0;
           renderGallery();
         } catch (err) {
           alert(`Failed to delete scene: ${err.message}`);
@@ -875,8 +983,8 @@
     try {
       const res = await apiFetch(`/api/scenes/${sceneId}/toggle-lr`, { method: "POST" });
       const idx = state.scenes.findIndex((s) => s.id === sceneId);
-      if (idx !== -1) state.scenes[idx] = res.scene;
-      if (!updateSceneCardInPlace(res.scene, "L/R swapped")) {
+      const updatedScene = idx !== -1 ? Object.assign(state.scenes[idx], res.scene) : res.scene;
+      if (!updateSceneCardInPlace(updatedScene, "L/R swapped")) {
         renderGallery();
       }
       const card = document.querySelector(`.scene-card[data-scene-id="${sceneId}"]`);
@@ -933,6 +1041,8 @@
 
     $("fsZoomSlider").value = String(state.masterZoom);
     $("fsZoomVal").textContent = `${state.masterZoom}%`;
+    $("fsGapSlider").value = String(state.pairGap);
+    $("fsGapVal").textContent = String(state.pairGap);
     syncGuidesUI();
 
     const ox = Number(scene.offset_x) || 0;
@@ -942,7 +1052,9 @@
     $("fsOffsetXVal").textContent = formatSignedPx(ox);
     $("fsOffsetYVal").textContent = formatSignedPx(oy);
 
+    layoutFullscreenSlots(scene);
     requestAnimationFrame(() => {
+      layoutFullscreenSlots(scene);
       applyAlignmentToPair($("fsSlotLeft"), $("fsSlotRight"), scene);
     });
   }
@@ -1153,6 +1265,26 @@
     $("masterZoomSlider").addEventListener("input", (e) => setMasterZoom(e.target.value));
     $("fsZoomSlider").addEventListener("input", (e) => setMasterZoom(e.target.value));
     $("pairGapSlider").addEventListener("input", (e) => setPairGap(e.target.value));
+    $("fsGapSlider").addEventListener("input", (e) => setPairGap(e.target.value));
+    $("galleryFullscreenBtn").addEventListener("click", () => {
+      if (!state.scenes.length) return;
+      const cards = Array.from(document.querySelectorAll(".scene-card"));
+      let targetId = state.scenes[0].id;
+      if (cards.length) {
+        const midY = window.innerHeight / 2;
+        let bestDist = Infinity;
+        cards.forEach((card) => {
+          const rect = card.getBoundingClientRect();
+          const cardMid = (rect.top + rect.bottom) / 2;
+          const dist = Math.abs(cardMid - midY);
+          if (dist < bestDist) {
+            bestDist = dist;
+            targetId = Number(card.dataset.sceneId);
+          }
+        });
+      }
+      openFullscreen(targetId);
+    });
     $("sortExifBtn").addEventListener("click", async () => {
       if (!state.scenes.length) return;
       const dir = state.exifSortDirection;
@@ -1222,9 +1354,9 @@
       if (state.fsSceneId === null) return;
       const res = await apiFetch(`/api/scenes/${state.fsSceneId}/auto-align`, { method: "POST" });
       const idx = state.scenes.findIndex((s) => s.id === state.fsSceneId);
-      if (idx !== -1) state.scenes[idx] = res.scene;
+      const updatedScene = idx !== -1 ? Object.assign(state.scenes[idx], res.scene) : res.scene;
       renderFullscreenScene();
-      if (!updateSceneCardInPlace(res.scene, "Auto-aligned")) {
+      if (!updateSceneCardInPlace(updatedScene, "Auto-aligned")) {
         renderGallery();
       }
     });
@@ -1294,20 +1426,29 @@
 
     if (typeof ResizeObserver !== "undefined") {
       state.resizeObserver = new ResizeObserver(() => refreshAllAlignments());
-      state.resizeObserver.observe($("fsSlotLeft"));
+      state.resizeObserver.observe($("fsViewport"));
     }
-    window.addEventListener("resize", refreshAllAlignments);
+    window.addEventListener("resize", () => {
+      syncTopbarHeight();
+      refreshAllAlignments();
+    });
   }
 
   // ---------- Init ----------
-  bindEvents();
-  loadUiPrefs();
-  setMasterZoom(state.masterZoom, false);
-  setPairGap(state.pairGap, false);
-  applyOverlayVisibility();
-  applyAnimationsSetting();
-  syncGuidesUI();
-  refreshImagedump();
-  loadSettingsForm();
-  loadScenes();
+  async function init() {
+    bindEvents();
+    syncTopbarHeight();
+    loadUiPrefs();
+    setMasterZoom(state.masterZoom, false);
+    setPairGap(state.pairGap, false);
+    applyOverlayVisibility();
+    applyAnimationsSetting();
+    syncGuidesUI();
+    refreshImagedump();
+    loadSettingsForm();
+    await loadScenes();
+    setActiveTab(state.scenes.length > 0 ? "gallery" : "upload", { reload: false });
+  }
+
+  init();
 })();
