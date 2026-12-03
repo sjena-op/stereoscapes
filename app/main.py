@@ -45,11 +45,13 @@ class SceneUpdatePayload(BaseModel):
     caption: str | None = None
     offset_x: int | None = Field(default=None, ge=-300, le=300)
     offset_y: int | None = Field(default=None, ge=-300, le=300)
+    rotation_deg: float | None = Field(default=None, ge=-10.0, le=10.0)
 
 
 class SettingsUpdatePayload(BaseModel):
     viewing_mode: str | None = None
     max_time_window_sec: float | None = Field(default=None, ge=5.0, le=86400.0)
+    pair_search_window_sec: float | None = Field(default=None, ge=10.0, le=604800.0)
     time_priority_weight: float | None = Field(default=None, ge=0.0, le=1.0)
     min_visual_similarity: float | None = Field(default=None, ge=0.0, le=1.0)
     reference_width_px: int | None = Field(default=None, ge=200, le=4000)
@@ -64,6 +66,13 @@ class SortExifPayload(BaseModel):
     direction: str = "asc"
 
 
+class UnpairedPairPayload(BaseModel):
+    left_id: int
+    right_id: int
+    label: str = ""
+    caption: str = ""
+
+
 def _is_allowed_image(filename: str) -> bool:
     return Path(filename).suffix.lower() in config.ALLOWED_IMAGE_EXTENSIONS
 
@@ -76,12 +85,32 @@ def _serialize_scene(scene: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _serialize_unpaired(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **item,
+        "url": f"/unpaired/{item['filename']}",
+    }
+
+
+def _move_to_media(src_path: Path, filename: str) -> str:
+    config.MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    candidate = Path(filename).name
+    dest = config.MEDIA_DIR / candidate
+    if dest.exists():
+        stem = Path(candidate).stem
+        ext = Path(candidate).suffix
+        candidate = f"{stem}_{uuid.uuid4().hex[:8]}{ext}"
+        dest = config.MEDIA_DIR / candidate
+    shutil.move(str(src_path), str(dest))
+    return candidate
+
+
 def _process_bulk_directory(
-    temp_dir: Path,
-    file_entries: list[tuple[Path, str]],
+    file_entries: list[tuple[Path, str, str]],
     *,
     run_id: str,
     source_name: str,
+    skipped_duplicates: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     run_logs: list[dict[str, Any]] = []
     settings = db.get_settings()
@@ -89,16 +118,18 @@ def _process_bulk_directory(
     run_logs.append(
         log_step(
             source_name,
-            f"Starting bulk processing for {len(file_entries)} image(s)",
+            f"Starting bulk processing for {len(file_entries)} new image(s)",
             run_id=run_id,
-            details={"files": [name for _, name in file_entries]},
+            details={"files": [name for _, name, _ in file_entries]},
         )
     )
 
     infos: list[stereo_engine.ImageInfo] = []
-    for path, orig_name in file_entries:
+    for path, orig_name, file_hash in file_entries:
         try:
-            info = stereo_engine.load_image_info(path, orig_name, run_id=run_id)
+            info = stereo_engine.load_image_info(
+                path, orig_name, sha256=file_hash, run_id=run_id
+            )
             infos.append(info)
         except Exception as exc:
             run_logs.append(
@@ -133,6 +164,7 @@ def _process_bulk_directory(
             right_original_name=right_info.original_name,
             offset_x=0,
             offset_y=0,
+            rotation_deg=0.0,
             width=w_l,
             height=h_l,
             similarity_score=group["similarity_score"],
@@ -145,6 +177,8 @@ def _process_bulk_directory(
             right_taken_at=(
                 right_info.exif_timestamp.isoformat() if right_info.exif_timestamp else None
             ),
+            left_sha256=left_info.sha256,
+            right_sha256=right_info.sha256,
         )
         created_scenes.append(_serialize_scene(scene))
         run_logs.append(
@@ -163,14 +197,43 @@ def _process_bulk_directory(
             )
         )
 
+    unpaired_items: list[dict[str, Any]] = []
+    for u_info in unpaired:
+        u_stored, w_u, h_u = stereo_engine.save_normalized_image(
+            u_info.path, config.UNPAIRED_DIR, u_info.original_name
+        )
+        u_ts = u_info.exif_timestamp or u_info.timestamp
+        u_row = db.create_unpaired_image(
+            filename=u_stored,
+            original_name=u_info.original_name,
+            sha256=u_info.sha256,
+            width=w_u,
+            height=h_u,
+            taken_at=u_ts.isoformat() if u_ts else None,
+        )
+        unpaired_items.append(_serialize_unpaired(u_row))
+        run_logs.append(
+            log_step(
+                "UNPAIRED_STAGE",
+                f"Saved unpaired image '{u_info.original_name}' to staging queue (#{u_row['id']})",
+                run_id=run_id,
+                details={"unpaired_id": u_row["id"], "filename": u_stored},
+            )
+        )
+
+    dups = skipped_duplicates or []
     run_logs.append(
         log_step(
             source_name,
-            f"Completed bulk run: {len(created_scenes)} scene(s) created, {len(unpaired)} unpaired",
+            (
+                f"Completed bulk run: {len(created_scenes)} scene(s) created, "
+                f"{len(unpaired_items)} staged unpaired, {len(dups)} duplicate(s) skipped"
+            ),
             run_id=run_id,
             details={
                 "created_count": len(created_scenes),
                 "unpaired": [u.original_name for u in unpaired],
+                "skipped_duplicates": dups,
             },
         )
     )
@@ -180,6 +243,8 @@ def _process_bulk_directory(
         "run_id": run_id,
         "created_scenes": created_scenes,
         "unpaired": [u.original_name for u in unpaired],
+        "unpaired_items": unpaired_items,
+        "skipped_duplicates": dups,
         "logs": all_run_logs if all_run_logs else run_logs,
     }
 
@@ -200,7 +265,22 @@ async def serve_media(filename: str) -> FileResponse:
     target = config.MEDIA_DIR / safe_name
     if not target.is_file():
         raise HTTPException(status_code=404, detail="Media file not found.")
-    return FileResponse(str(target))
+    return FileResponse(
+        str(target),
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
+@app.get("/unpaired/{filename}")
+async def serve_unpaired(filename: str) -> FileResponse:
+    safe_name = Path(filename).name
+    target = config.UNPAIRED_DIR / safe_name
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Unpaired media file not found.")
+    return FileResponse(
+        str(target),
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
 
 
 @app.get("/api/health")
@@ -208,29 +288,8 @@ async def health() -> dict[str, Any]:
     return {"status": "ok", "db_path": str(config.DB_PATH)}
 
 
-@app.get("/api/imagedump")
-async def list_imagedump() -> dict[str, Any]:
-    dump_dir = config.IMAGEDUMP_DIR
-    if not dump_dir.exists():
-        return {"directory": str(dump_dir), "files": []}
-
-    files: list[dict[str, Any]] = []
-    for entry in sorted(dump_dir.iterdir()):
-        if entry.is_file() and _is_allowed_image(entry.name):
-            ts, ts_source = stereo_engine.extract_timestamp(entry, entry.name)
-            files.append(
-                {
-                    "name": entry.name,
-                    "size_bytes": entry.stat().st_size,
-                    "timestamp": ts.isoformat() if ts else None,
-                    "timestamp_source": ts_source,
-                }
-            )
-    return {"directory": str(dump_dir), "files": files}
-
-
 @app.post("/api/upload/bulk")
-async def upload_bulk(files: list[UploadFile] = File(...)) -> dict[str, Any]:
+def upload_bulk(files: list[UploadFile] = File(...)) -> dict[str, Any]:
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
 
@@ -239,7 +298,10 @@ async def upload_bulk(files: list[UploadFile] = File(...)) -> dict[str, Any]:
     temp_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        entries: list[tuple[Path, str]] = []
+        staged: list[tuple[Path, str, str]] = []
+        skipped_duplicates: list[dict[str, str]] = []
+        supported_count = 0
+
         for idx, upload in enumerate(files):
             orig_name = Path(upload.filename or f"upload_{idx}.jpg").name
             if not _is_allowed_image(orig_name):
@@ -250,62 +312,73 @@ async def upload_bulk(files: list[UploadFile] = File(...)) -> dict[str, Any]:
                     level="WARNING",
                 )
                 continue
+            supported_count += 1
             dest = temp_dir / f"{idx:03d}_{orig_name}"
             with dest.open("wb") as out:
                 shutil.copyfileobj(upload.file, out)
-            entries.append((dest, orig_name))
-            log_step(
-                "UPLOAD_BULK",
-                f"Staged uploaded file '{orig_name}' in temp dir",
-                run_id=run_id,
-                details={"temp_path": str(dest)},
-            )
+            file_hash = stereo_engine.compute_file_sha256(dest)
+            staged.append((dest, orig_name, file_hash))
 
-        if not entries:
+        if supported_count == 0:
             raise HTTPException(
                 status_code=400,
                 detail="No supported image files found (.jpg, .jpeg, .png, .webp).",
             )
 
-        return _process_bulk_directory(
-            temp_dir, entries, run_id=run_id, source_name="UPLOAD_BULK"
-        )
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        log_step("CLEANUP", f"Removed temp upload directory for run {run_id}", run_id=run_id)
+        existing_hashes = db.find_existing_checksums({h for _, _, h in staged})
+        seen_in_batch: set[str] = set()
+        entries: list[tuple[Path, str, str]] = []
 
-
-@app.post("/api/upload/import-dump")
-async def import_imagedump() -> dict[str, Any]:
-    dump_dir = config.IMAGEDUMP_DIR
-    if not dump_dir.exists():
-        raise HTTPException(status_code=404, detail="imagedump directory not found.")
-
-    source_files = [
-        p for p in sorted(dump_dir.iterdir()) if p.is_file() and _is_allowed_image(p.name)
-    ]
-    if not source_files:
-        raise HTTPException(status_code=400, detail="No supported images found in imagedump/.")
-
-    run_id = uuid.uuid4().hex[:10]
-    temp_dir = config.TEMP_UPLOAD_DIR / run_id
-    temp_dir.mkdir(parents=True, exist_ok=True)
-
-    try:
-        entries: list[tuple[Path, str]] = []
-        for idx, src in enumerate(source_files):
-            dest = temp_dir / f"{idx:03d}_{src.name}"
-            shutil.copy2(src, dest)
-            entries.append((dest, src.name))
+        for dest, orig_name, file_hash in staged:
+            if file_hash in existing_hashes:
+                dest.unlink(missing_ok=True)
+                skipped_duplicates.append(
+                    {"filename": orig_name, "reason": "already_exists"}
+                )
+                log_step(
+                    "DUPLICATE_SKIP",
+                    f"Skipped '{orig_name}' (checksum already exists in library)",
+                    run_id=run_id,
+                    details={"filename": orig_name, "sha256": file_hash[:12]},
+                )
+                continue
+            if file_hash in seen_in_batch:
+                dest.unlink(missing_ok=True)
+                skipped_duplicates.append(
+                    {"filename": orig_name, "reason": "duplicate_in_batch"}
+                )
+                log_step(
+                    "DUPLICATE_SKIP",
+                    f"Skipped '{orig_name}' (duplicate within uploaded batch)",
+                    run_id=run_id,
+                    details={"filename": orig_name, "sha256": file_hash[:12]},
+                )
+                continue
+            seen_in_batch.add(file_hash)
+            entries.append((dest, orig_name, file_hash))
             log_step(
-                "IMPORT_DUMP",
-                f"Copied '{src.name}' from imagedump/ into temp staging dir",
+                "UPLOAD_BULK",
+                f"Staged uploaded file '{orig_name}' in temp dir",
                 run_id=run_id,
-                details={"temp_path": str(dest)},
+                details={"temp_path": str(dest), "sha256": file_hash[:12]},
             )
 
+        if not entries:
+            all_run_logs = list(reversed(db.list_logs(limit=200, run_id=run_id)))
+            return {
+                "run_id": run_id,
+                "created_scenes": [],
+                "unpaired": [],
+                "unpaired_items": [],
+                "skipped_duplicates": skipped_duplicates,
+                "logs": all_run_logs,
+            }
+
         return _process_bulk_directory(
-            temp_dir, entries, run_id=run_id, source_name="IMPORT_DUMP"
+            entries,
+            run_id=run_id,
+            source_name="UPLOAD_BULK",
+            skipped_duplicates=skipped_duplicates,
         )
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -313,7 +386,7 @@ async def import_imagedump() -> dict[str, Any]:
 
 
 @app.post("/api/upload/sequential")
-async def upload_sequential(
+def upload_sequential(
     left_file: UploadFile = File(...),
     right_file: UploadFile = File(...),
     label: str = Form(""),
@@ -339,6 +412,39 @@ async def upload_sequential(
         with right_temp.open("wb") as out_r:
             shutil.copyfileobj(right_file.file, out_r)
 
+        left_hash = stereo_engine.compute_file_sha256(left_temp)
+        right_hash = stereo_engine.compute_file_sha256(right_temp)
+        if left_hash == right_hash:
+            log_step(
+                "DUPLICATE_SKIP",
+                "Rejected sequential upload: Left and Right images are identical",
+                run_id=run_id,
+                level="WARNING",
+            )
+            raise HTTPException(
+                status_code=400,
+                detail="Left and Right images cannot be identical files.",
+            )
+
+        existing_hashes = db.find_existing_checksums({left_hash, right_hash})
+        if existing_hashes:
+            dups = [
+                name
+                for name, h in ((left_orig, left_hash), (right_orig, right_hash))
+                if h in existing_hashes
+            ]
+            log_step(
+                "DUPLICATE_SKIP",
+                f"Rejected sequential upload: duplicate checksum for {', '.join(dups)}",
+                run_id=run_id,
+                level="WARNING",
+                details={"duplicates": dups},
+            )
+            raise HTTPException(
+                status_code=409,
+                detail=f"Image already exists in library or unpaired queue: {', '.join(dups)}.",
+            )
+
         log_step(
             "UPLOAD_SEQUENTIAL",
             f"Staged sequential pair L='{left_orig}', R='{right_orig}'",
@@ -347,8 +453,12 @@ async def upload_sequential(
         )
 
         settings = db.get_settings()
-        info_l = stereo_engine.load_image_info(left_temp, left_orig, run_id=run_id)
-        info_r = stereo_engine.load_image_info(right_temp, right_orig, run_id=run_id)
+        info_l = stereo_engine.load_image_info(
+            left_temp, left_orig, sha256=left_hash, run_id=run_id
+        )
+        info_r = stereo_engine.load_image_info(
+            right_temp, right_orig, sha256=right_hash, run_id=run_id
+        )
         sim = stereo_engine.compute_pair_similarity(
             info_l, info_r, settings, run_id=run_id, require_valid=False
         )
@@ -372,6 +482,7 @@ async def upload_sequential(
             right_original_name=right_orig,
             offset_x=0,
             offset_y=0,
+            rotation_deg=0.0,
             width=w_l,
             height=h_l,
             similarity_score=sim["combined_score"],
@@ -380,6 +491,8 @@ async def upload_sequential(
             lr_method="manual_sequential",
             left_taken_at=info_l.exif_timestamp.isoformat() if info_l.exif_timestamp else None,
             right_taken_at=info_r.exif_timestamp.isoformat() if info_r.exif_timestamp else None,
+            left_sha256=left_hash,
+            right_sha256=right_hash,
         )
 
         log_step(
@@ -405,6 +518,173 @@ async def upload_sequential(
         log_step("CLEANUP", f"Removed temp upload directory for run {run_id}", run_id=run_id)
 
 
+@app.get("/api/unpaired")
+async def get_unpaired_items() -> dict[str, Any]:
+    items = [_serialize_unpaired(item) for item in db.list_unpaired_images()]
+    return {"items": items}
+
+
+@app.post("/api/unpaired/pair")
+def pair_unpaired_endpoint(payload: UnpairedPairPayload) -> dict[str, Any]:
+    if payload.left_id == payload.right_id:
+        raise HTTPException(status_code=400, detail="Left and Right images must be different.")
+
+    left_item = db.get_unpaired_image(payload.left_id)
+    right_item = db.get_unpaired_image(payload.right_id)
+    if left_item is None or right_item is None:
+        raise HTTPException(status_code=404, detail="Selected unpaired image not found.")
+
+    left_src = config.UNPAIRED_DIR / left_item["filename"]
+    right_src = config.UNPAIRED_DIR / right_item["filename"]
+    if not (left_src.is_file() and right_src.is_file()):
+        raise HTTPException(status_code=404, detail="Unpaired image file missing on disk.")
+
+    run_id = uuid.uuid4().hex[:10]
+    settings = db.get_settings()
+    info_l = stereo_engine.load_image_info(
+        left_src, left_item["original_name"], sha256=left_item["sha256"], run_id=run_id
+    )
+    info_r = stereo_engine.load_image_info(
+        right_src, right_item["original_name"], sha256=right_item["sha256"], run_id=run_id
+    )
+    sim = stereo_engine.compute_pair_similarity(
+        info_l, info_r, settings, run_id=run_id, require_valid=False
+    )
+
+    left_stored = _move_to_media(left_src, left_item["filename"])
+    right_stored = _move_to_media(right_src, right_item["filename"])
+
+    existing_count = len(db.list_scenes())
+    final_label = payload.label.strip() or f"Scene {existing_count + 1:03d}"
+
+    scene = db.create_scene(
+        label=final_label,
+        caption=payload.caption.strip(),
+        left_filename=left_stored,
+        right_filename=right_stored,
+        left_original_name=left_item["original_name"],
+        right_original_name=right_item["original_name"],
+        offset_x=0,
+        offset_y=0,
+        rotation_deg=0.0,
+        width=left_item["width"],
+        height=left_item["height"],
+        similarity_score=sim["combined_score"],
+        time_diff_seconds=sim["dt_seconds"],
+        lr_confidence=1.0,
+        lr_method="manual_unpaired",
+        left_taken_at=left_item["taken_at"],
+        right_taken_at=right_item["taken_at"],
+        left_sha256=left_item["sha256"],
+        right_sha256=right_item["sha256"],
+    )
+
+    db.delete_unpaired_image(left_item["id"])
+    db.delete_unpaired_image(right_item["id"])
+
+    log_step(
+        "UNPAIRED_PAIR",
+        f"Paired unpaired #{left_item['id']} + #{right_item['id']} into scene #{scene['id']} '{scene['label']}'",
+        run_id=run_id,
+        details={"scene_id": scene["id"], "left_id": left_item["id"], "right_id": right_item["id"]},
+    )
+    return {"scene": _serialize_scene(scene), "run_id": run_id}
+
+
+@app.post("/api/unpaired/reprocess")
+def reprocess_unpaired_endpoint() -> dict[str, Any]:
+    items = db.list_unpaired_images()
+    if len(items) < 2:
+        return {
+            "run_id": uuid.uuid4().hex[:10],
+            "created_scenes": [],
+            "remaining_unpaired": [_serialize_unpaired(i) for i in items],
+            "logs": [],
+        }
+
+    run_id = uuid.uuid4().hex[:10]
+    settings = db.get_settings()
+    infos: list[stereo_engine.ImageInfo] = []
+    item_by_sha: dict[str, dict[str, Any]] = {}
+
+    for item in items:
+        src = config.UNPAIRED_DIR / item["filename"]
+        if not src.is_file():
+            continue
+        info = stereo_engine.load_image_info(
+            src, item["original_name"], sha256=item["sha256"], run_id=run_id
+        )
+        infos.append(info)
+        item_by_sha[item["sha256"]] = item
+
+    groups, _ = stereo_engine.group_scenes(infos, settings, run_id=run_id)
+    created_scenes: list[dict[str, Any]] = []
+
+    for group in groups:
+        left_info: stereo_engine.ImageInfo = group["left"]
+        right_info: stereo_engine.ImageInfo = group["right"]
+        left_item = item_by_sha[left_info.sha256]
+        right_item = item_by_sha[right_info.sha256]
+
+        left_stored = _move_to_media(left_info.path, left_item["filename"])
+        right_stored = _move_to_media(right_info.path, right_item["filename"])
+
+        scene = db.create_scene(
+            label=group["label"],
+            caption="",
+            left_filename=left_stored,
+            right_filename=right_stored,
+            left_original_name=left_item["original_name"],
+            right_original_name=right_item["original_name"],
+            offset_x=0,
+            offset_y=0,
+            rotation_deg=0.0,
+            width=left_item["width"],
+            height=left_item["height"],
+            similarity_score=group["similarity_score"],
+            time_diff_seconds=group["time_diff_seconds"],
+            lr_confidence=group["lr_confidence"],
+            lr_method=group["lr_method"],
+            left_taken_at=left_item["taken_at"],
+            right_taken_at=right_item["taken_at"],
+            left_sha256=left_item["sha256"],
+            right_sha256=right_item["sha256"],
+        )
+        db.delete_unpaired_image(left_item["id"])
+        db.delete_unpaired_image(right_item["id"])
+        created_scenes.append(_serialize_scene(scene))
+
+    remaining = [_serialize_unpaired(i) for i in db.list_unpaired_images()]
+    log_step(
+        "UNPAIRED_PAIR",
+        f"Reprocessed unpaired queue: {len(created_scenes)} scene(s) formed, {len(remaining)} remaining",
+        run_id=run_id,
+    )
+    all_run_logs = list(reversed(db.list_logs(limit=200, run_id=run_id)))
+    return {
+        "run_id": run_id,
+        "created_scenes": created_scenes,
+        "remaining_unpaired": remaining,
+        "logs": all_run_logs,
+    }
+
+
+@app.delete("/api/unpaired/{item_id}")
+async def delete_unpaired_endpoint(item_id: int) -> dict[str, Any]:
+    deleted = db.delete_unpaired_image(item_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Unpaired item not found.")
+    target = config.UNPAIRED_DIR / deleted["filename"]
+    if target.is_file():
+        target.unlink()
+    log_step(
+        "UNPAIRED_DELETE",
+        f"Removed unpaired image #{item_id} '{deleted['original_name']}'",
+        details={"unpaired_id": item_id, "original_name": deleted["original_name"]},
+    )
+    return {"deleted_id": item_id}
+
+
 @app.get("/api/scenes")
 async def get_scenes() -> dict[str, Any]:
     settings = db.get_settings()
@@ -417,7 +697,7 @@ async def get_scenes() -> dict[str, Any]:
 
 
 @app.post("/api/scenes/auto-align-all")
-async def auto_align_all_scenes() -> dict[str, Any]:
+def auto_align_all_scenes() -> dict[str, Any]:
     run_id = uuid.uuid4().hex[:10]
     settings = db.get_settings()
     ref_width = int(settings.get("reference_width_px", 1000))
@@ -442,10 +722,15 @@ async def auto_align_all_scenes() -> dict[str, Any]:
                 level="WARNING",
             )
             continue
-        offset_x, offset_y = stereo_engine.estimate_alignment_offset(
+        offset_x, offset_y, rotation_deg = stereo_engine.estimate_alignment_offset(
             left_path, right_path, reference_width=ref_width, run_id=run_id
         )
-        db.update_scene(scene["id"], offset_x=offset_x, offset_y=offset_y)
+        db.update_scene(
+            scene["id"],
+            offset_x=offset_x,
+            offset_y=offset_y,
+            rotation_deg=rotation_deg,
+        )
         updated_count += 1
 
     log_step(
@@ -519,6 +804,7 @@ async def patch_scene(scene_id: int, payload: SceneUpdatePayload) -> dict[str, A
         caption=payload.caption,
         offset_x=payload.offset_x,
         offset_y=payload.offset_y,
+        rotation_deg=payload.rotation_deg,
     )
     log_step(
         "SCENE_UPDATE",
@@ -529,6 +815,7 @@ async def patch_scene(scene_id: int, payload: SceneUpdatePayload) -> dict[str, A
             "caption": updated["caption"],
             "offset_x": updated["offset_x"],
             "offset_y": updated["offset_y"],
+            "rotation_deg": updated.get("rotation_deg", 0.0),
         },
     )
     return {"scene": _serialize_scene(updated)}
@@ -550,13 +837,16 @@ async def toggle_scene_lr(scene_id: int) -> dict[str, Any]:
             "scene_id": scene_id,
             "left_filename": updated["left_filename"],
             "right_filename": updated["right_filename"],
+            "offset_x": updated["offset_x"],
+            "offset_y": updated["offset_y"],
+            "rotation_deg": updated.get("rotation_deg", 0.0),
         },
     )
     return {"scene": _serialize_scene(updated)}
 
 
 @app.post("/api/scenes/{scene_id}/auto-align")
-async def auto_align_scene(scene_id: int) -> dict[str, Any]:
+def auto_align_scene(scene_id: int) -> dict[str, Any]:
     scene = db.get_scene(scene_id)
     if scene is None:
         raise HTTPException(status_code=404, detail="Scene not found.")
@@ -569,10 +859,15 @@ async def auto_align_scene(scene_id: int) -> dict[str, Any]:
     run_id = uuid.uuid4().hex[:10]
     settings = db.get_settings()
     ref_width = int(settings.get("reference_width_px", 1000))
-    offset_x, offset_y = stereo_engine.estimate_alignment_offset(
+    offset_x, offset_y, rotation_deg = stereo_engine.estimate_alignment_offset(
         left_path, right_path, reference_width=ref_width, run_id=run_id
     )
-    updated = db.update_scene(scene_id, offset_x=offset_x, offset_y=offset_y)
+    updated = db.update_scene(
+        scene_id,
+        offset_x=offset_x,
+        offset_y=offset_y,
+        rotation_deg=rotation_deg,
+    )
     return {"scene": _serialize_scene(updated), "run_id": run_id}
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import uuid
@@ -14,6 +15,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
+from app import config
 from app.logger import log_step
 
 # Regex patterns prioritized for extracting capture timestamps from filenames.
@@ -51,6 +53,19 @@ class ImageInfo:
     descriptors: np.ndarray | None = None
     detector_name: str = "SIFT"
     exif_timestamp: datetime | None = None
+    sha256: str = ""
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute hex SHA-256 checksum of a file using streaming 64 KB chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def extract_exif_datetime(path: Path) -> datetime | None:
@@ -130,10 +145,12 @@ def load_image_info(
     path: Path,
     original_name: str,
     *,
+    sha256: str | None = None,
     run_id: str | None = None,
     db_path: Path | None = None,
 ) -> ImageInfo:
     """Load an image, normalize EXIF orientation, extract timestamp, and compute features."""
+    file_hash = sha256 or compute_file_sha256(path)
     timestamp, ts_source = extract_timestamp(path, original_name)
     exif_timestamp = extract_capture_datetime(path, original_name)
 
@@ -198,6 +215,7 @@ def load_image_info(
         descriptors=descriptors,
         detector_name=detector_name,
         exif_timestamp=exif_timestamp,
+        sha256=file_hash,
     )
 
 
@@ -524,17 +542,63 @@ def group_scenes(
     run_id: str | None = None,
     db_path: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[ImageInfo]]:
-    """Group candidate images into stereo pairs maximizing similarity & time closeness."""
+    """Group candidate images into stereo pairs using a timestamp sliding window."""
     n = len(infos)
-    candidates: list[tuple[float, int, int, dict[str, Any]]] = []
+    pair_window_sec = max(10.0, float(settings.get("pair_search_window_sec", 3600.0)))
 
-    for i in range(n):
-        for j in range(i + 1, n):
-            sim = compute_pair_similarity(
-                infos[i], infos[j], settings, run_id=run_id, db_path=db_path
-            )
-            if sim["is_visually_compatible"] and sim["combined_score"] > 0:
-                candidates.append((sim["combined_score"], i, j, sim))
+    timed: list[tuple[int, datetime]] = []
+    untimed: list[int] = []
+    for idx, info in enumerate(infos):
+        ts = info.timestamp or info.exif_timestamp
+        if ts is not None:
+            timed.append((idx, ts))
+        else:
+            untimed.append(idx)
+
+    timed.sort(key=lambda item: item[1])
+    pairs_to_eval: set[tuple[int, int]] = set()
+
+    for p in range(len(timed)):
+        idx_a, ts_a = timed[p]
+        for q in range(p + 1, len(timed)):
+            idx_b, ts_b = timed[q]
+            if (ts_b - ts_a).total_seconds() > pair_window_sec:
+                break
+            a, b = (idx_a, idx_b) if idx_a < idx_b else (idx_b, idx_a)
+            pairs_to_eval.add((a, b))
+
+    for u_idx in untimed:
+        for other_idx in range(n):
+            if u_idx == other_idx:
+                continue
+            a, b = (u_idx, other_idx) if u_idx < other_idx else (other_idx, u_idx)
+            pairs_to_eval.add((a, b))
+
+    total_possible = n * (n - 1) // 2
+    if n > 1:
+        log_step(
+            "SLIDING_WINDOW",
+            (
+                f"Evaluating {len(pairs_to_eval)}/{total_possible} candidate pair(s) "
+                f"within {pair_window_sec:.0f}s window"
+            ),
+            run_id=run_id,
+            details={
+                "image_count": n,
+                "evaluated_pairs": len(pairs_to_eval),
+                "total_possible_pairs": total_possible,
+                "pair_search_window_sec": pair_window_sec,
+            },
+            db_path=db_path,
+        )
+
+    candidates: list[tuple[float, int, int, dict[str, Any]]] = []
+    for i, j in sorted(pairs_to_eval):
+        sim = compute_pair_similarity(
+            infos[i], infos[j], settings, run_id=run_id, db_path=db_path
+        )
+        if sim["is_visually_compatible"] and sim["combined_score"] > 0:
+            candidates.append((sim["combined_score"], i, j, sim))
 
     candidates.sort(key=lambda item: item[0], reverse=True)
 
@@ -600,18 +664,38 @@ def estimate_alignment_offset(
     reference_width: int = 1000,
     run_id: str | None = None,
     db_path: Path | None = None,
-) -> tuple[int, int]:
-    """Estimate (offset_x, offset_y) in reference-width px to align right image wrt left."""
+) -> tuple[int, int, float]:
+    """Estimate (offset_x, offset_y, rotation_deg) to align right image wrt left."""
     info_l = load_image_info(left_path, left_path.name, run_id=run_id, db_path=db_path)
     info_r = load_image_info(right_path, right_path.name, run_id=run_id, db_path=db_path)
 
     pts_l, pts_r, _, inliers = _match_keypoints(info_l, info_r)
     scale_to_ref = float(reference_width) / float(max(1, info_l.work_width))
+    rotation_deg = 0.0
 
     if inliers >= 8 and len(pts_l) >= 8:
-        dx_med = float(np.median(pts_l[:, 0] - pts_r[:, 0]))
-        dy_med = float(np.median(pts_l[:, 1] - pts_r[:, 1]))
-        method = "feature_median"
+        affine_m, _ = cv2.estimateAffinePartial2D(
+            pts_r, pts_l, method=cv2.RANSAC, ransacReprojThreshold=4.0
+        )
+        if affine_m is not None:
+            raw_deg = math.degrees(math.atan2(float(affine_m[1, 0]), float(affine_m[0, 0])))
+            rotation_deg = round(max(-5.0, min(5.0, raw_deg)), 1)
+
+        if abs(rotation_deg) >= 0.05:
+            rad = math.radians(rotation_deg)
+            cos_a, sin_a = math.cos(rad), math.sin(rad)
+            cx = info_r.work_width / 2.0
+            cy = info_r.work_height / 2.0
+            dx_c = pts_r[:, 0] - cx
+            dy_c = pts_r[:, 1] - cy
+            pts_r_rot_x = cx + dx_c * cos_a - dy_c * sin_a
+            pts_r_rot_y = cy + dx_c * sin_a + dy_c * cos_a
+            dx_med = float(np.median(pts_l[:, 0] - pts_r_rot_x))
+            dy_med = float(np.median(pts_l[:, 1] - pts_r_rot_y))
+        else:
+            dx_med = float(np.median(pts_l[:, 0] - pts_r[:, 0]))
+            dy_med = float(np.median(pts_l[:, 1] - pts_r[:, 1]))
+        method = "feature_affine"
     else:
         ha, wa = info_l.small_gray.shape[:2]
         hb, wb = info_r.small_gray.shape[:2]
@@ -629,34 +713,53 @@ def estimate_alignment_offset(
         offset_y = int(max(-200, min(200, round(-dy * scale_small))))
         log_step(
             "AUTO_ALIGN",
-            f"Estimated alignment via phase_correlate: offset_x={offset_x}, offset_y={offset_y}",
+            (
+                f"Estimated alignment via phase_correlate: "
+                f"offset_x={offset_x}, offset_y={offset_y}, rotation_deg=0.0"
+            ),
             run_id=run_id,
-            details={"method": "phase_correlate", "offset_x": offset_x, "offset_y": offset_y},
+            details={
+                "method": "phase_correlate",
+                "offset_x": offset_x,
+                "offset_y": offset_y,
+                "rotation_deg": 0.0,
+            },
             db_path=db_path,
         )
-        return offset_x, offset_y
+        return offset_x, offset_y, 0.0
 
     offset_x = int(max(-150, min(150, round(dx_med * scale_to_ref))))
     offset_y = int(max(-200, min(200, round(dy_med * scale_to_ref))))
 
     log_step(
         "AUTO_ALIGN",
-        f"Estimated alignment via {method} ({inliers} inliers): offset_x={offset_x}, offset_y={offset_y}",
+        (
+            f"Estimated alignment via {method} ({inliers} inliers): "
+            f"offset_x={offset_x}, offset_y={offset_y}, rotation_deg={rotation_deg}"
+        ),
         run_id=run_id,
         details={
             "method": method,
             "inliers": inliers,
             "offset_x": offset_x,
             "offset_y": offset_y,
+            "rotation_deg": rotation_deg,
         },
         db_path=db_path,
     )
-    return offset_x, offset_y
+    return offset_x, offset_y, rotation_deg
 
 
-def save_normalized_image(src_path: Path, dest_dir: Path, original_name: str) -> tuple[str, int, int]:
-    """Save an EXIF-transposed, orientation-clean image to dest_dir; return (filename, w, h)."""
+def save_normalized_image(
+    src_path: Path,
+    dest_dir: Path,
+    original_name: str,
+    *,
+    max_dim: int | None = None,
+) -> tuple[str, int, int]:
+    """Save an EXIF-transposed, UHD-capped image to dest_dir; return (filename, w, h)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
+    cap_dim = max_dim if max_dim is not None else config.MAX_STORED_IMAGE_DIM
     safe_orig = Path(original_name).name
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(safe_orig).stem) or "image"
     ext = Path(safe_orig).suffix.lower()
@@ -680,24 +783,41 @@ def save_normalized_image(src_path: Path, dest_dir: Path, original_name: str) ->
             exif_bytes = None
 
         normalized = ImageOps.exif_transpose(img)
+        w0, h0 = normalized.size
+        if cap_dim > 0 and max(w0, h0) > cap_dim:
+            scale = cap_dim / float(max(w0, h0))
+            new_size = (max(1, int(round(w0 * scale))), max(1, int(round(h0 * scale))))
+            normalized = normalized.resize(new_size, Image.Resampling.LANCZOS)
+
         if ext in {".jpg", ".jpeg"}:
             out_img = normalized.convert("RGB")
             if exif_bytes:
                 try:
-                    out_img.save(dest_path, format="JPEG", quality=92, optimize=True, exif=exif_bytes)
+                    out_img.save(
+                        dest_path,
+                        format="JPEG",
+                        quality=88,
+                        optimize=True,
+                        progressive=True,
+                        exif=exif_bytes,
+                    )
                 except Exception:
-                    out_img.save(dest_path, format="JPEG", quality=92, optimize=True)
+                    out_img.save(
+                        dest_path, format="JPEG", quality=88, optimize=True, progressive=True
+                    )
             else:
-                out_img.save(dest_path, format="JPEG", quality=92, optimize=True)
+                out_img.save(
+                    dest_path, format="JPEG", quality=88, optimize=True, progressive=True
+                )
         elif ext == ".webp":
             out_img = normalized.convert("RGB")
             if exif_bytes:
                 try:
-                    out_img.save(dest_path, format="WEBP", quality=92, exif=exif_bytes)
+                    out_img.save(dest_path, format="WEBP", quality=88, exif=exif_bytes)
                 except Exception:
-                    out_img.save(dest_path, format="WEBP", quality=92)
+                    out_img.save(dest_path, format="WEBP", quality=88)
             else:
-                out_img.save(dest_path, format="WEBP", quality=92)
+                out_img.save(dest_path, format="WEBP", quality=88)
         else:
             out_img = normalized.convert("RGBA" if normalized.mode in ("RGBA", "LA") else "RGB")
             out_img.save(dest_path, format="PNG")

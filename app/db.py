@@ -56,6 +56,7 @@ def init_db(db_path: Path | None = None) -> None:
                 right_original_name TEXT NOT NULL,
                 offset_x INTEGER NOT NULL DEFAULT 0,
                 offset_y INTEGER NOT NULL DEFAULT 0,
+                rotation_deg REAL NOT NULL DEFAULT 0.0,
                 width INTEGER NOT NULL DEFAULT 0,
                 height INTEGER NOT NULL DEFAULT 0,
                 similarity_score REAL,
@@ -64,10 +65,25 @@ def init_db(db_path: Path | None = None) -> None:
                 lr_method TEXT,
                 left_taken_at TEXT,
                 right_taken_at TEXT,
+                left_sha256 TEXT,
+                right_sha256 TEXT,
                 sort_order INTEGER,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS unpaired_images (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filename TEXT NOT NULL,
+                original_name TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                width INTEGER NOT NULL DEFAULT 0,
+                height INTEGER NOT NULL DEFAULT 0,
+                taken_at TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_unpaired_sha256 ON unpaired_images(sha256);
 
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
@@ -106,16 +122,34 @@ def init_db(db_path: Path | None = None) -> None:
 def _resolve_taken_at(stored_filename: str, original_name: str) -> str | None:
     from app import stereo_engine
 
-    for candidate in (
-        config.MEDIA_DIR / stored_filename,
-        config.IMAGEDUMP_DIR / original_name,
-    ):
-        if candidate.is_file():
-            dt = stereo_engine.extract_capture_datetime(candidate, original_name)
-            if dt is not None:
-                return dt.isoformat()
+    candidate = config.MEDIA_DIR / stored_filename
+    if candidate.is_file():
+        dt = stereo_engine.extract_capture_datetime(candidate, original_name)
+        if dt is not None:
+            return dt.isoformat()
     dt = stereo_engine.extract_capture_datetime(None, original_name)
     return dt.isoformat() if dt is not None else None
+
+
+def _resolve_media_sha256(stored_filename: str) -> str | None:
+    from app import stereo_engine
+
+    candidate = config.MEDIA_DIR / stored_filename
+    if candidate.is_file():
+        return stereo_engine.compute_file_sha256(candidate)
+    return None
+
+
+def _prune_logs(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        DELETE FROM processing_logs
+        WHERE id NOT IN (
+            SELECT id FROM processing_logs ORDER BY id DESC LIMIT ?
+        )
+        """,
+        (int(config.MAX_PROCESSING_LOGS),),
+    )
 
 
 def _migrate_and_backfill_scenes(conn: sqlite3.Connection) -> None:
@@ -123,13 +157,19 @@ def _migrate_and_backfill_scenes(conn: sqlite3.Connection) -> None:
         row["name"] for row in conn.execute("PRAGMA table_info(scenes)").fetchall()
     }
     migrations = [
+        ("rotation_deg", "REAL NOT NULL DEFAULT 0.0"),
         ("left_taken_at", "TEXT"),
         ("right_taken_at", "TEXT"),
+        ("left_sha256", "TEXT"),
+        ("right_sha256", "TEXT"),
         ("sort_order", "INTEGER"),
     ]
     for col_name, col_type in migrations:
         if col_name not in existing_cols:
             conn.execute(f"ALTER TABLE scenes ADD COLUMN {col_name} {col_type}")
+
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_scenes_left_sha256 ON scenes(left_sha256)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_scenes_right_sha256 ON scenes(right_sha256)")
 
     null_order_rows = conn.execute(
         "SELECT id FROM scenes WHERE sort_order IS NULL ORDER BY id DESC"
@@ -143,26 +183,40 @@ def _migrate_and_backfill_scenes(conn: sqlite3.Connection) -> None:
             conn.execute("UPDATE scenes SET sort_order = ? WHERE id = ?", (next_order, r["id"]))
             next_order += 1
 
-    missing_ts_rows = conn.execute(
+    missing_meta_rows = conn.execute(
         """
         SELECT id, left_filename, right_filename, left_original_name, right_original_name,
-               left_taken_at, right_taken_at
+               left_taken_at, right_taken_at, left_sha256, right_sha256
         FROM scenes
         WHERE left_taken_at IS NULL OR right_taken_at IS NULL
+           OR left_sha256 IS NULL OR right_sha256 IS NULL
         """
     ).fetchall()
-    for r in missing_ts_rows:
+    for r in missing_meta_rows:
         left_ts = r["left_taken_at"] or _resolve_taken_at(
             r["left_filename"], r["left_original_name"]
         )
         right_ts = r["right_taken_at"] or _resolve_taken_at(
             r["right_filename"], r["right_original_name"]
         )
-        if left_ts != r["left_taken_at"] or right_ts != r["right_taken_at"]:
+        left_sha = r["left_sha256"] or _resolve_media_sha256(r["left_filename"])
+        right_sha = r["right_sha256"] or _resolve_media_sha256(r["right_filename"])
+        if (
+            left_ts != r["left_taken_at"]
+            or right_ts != r["right_taken_at"]
+            or left_sha != r["left_sha256"]
+            or right_sha != r["right_sha256"]
+        ):
             conn.execute(
-                "UPDATE scenes SET left_taken_at = ?, right_taken_at = ? WHERE id = ?",
-                (left_ts, right_ts, r["id"]),
+                """
+                UPDATE scenes
+                SET left_taken_at = ?, right_taken_at = ?, left_sha256 = ?, right_sha256 = ?
+                WHERE id = ?
+                """,
+                (left_ts, right_ts, left_sha, right_sha, r["id"]),
             )
+
+    _prune_logs(conn)
 
 
 def _deserialize_setting_value(key: str, raw_value: str) -> Any:
@@ -247,6 +301,7 @@ def create_scene(
     right_original_name: str,
     offset_x: int = 0,
     offset_y: int = 0,
+    rotation_deg: float = 0.0,
     width: int = 0,
     height: int = 0,
     similarity_score: float | None = None,
@@ -255,6 +310,8 @@ def create_scene(
     lr_method: str | None = None,
     left_taken_at: str | None = None,
     right_taken_at: str | None = None,
+    left_sha256: str | None = None,
+    right_sha256: str | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Insert a new stereo scene and return its persisted record."""
@@ -271,11 +328,11 @@ def create_scene(
             INSERT INTO scenes (
                 label, caption, left_filename, right_filename,
                 left_original_name, right_original_name,
-                offset_x, offset_y, width, height,
+                offset_x, offset_y, rotation_deg, width, height,
                 similarity_score, time_diff_seconds, lr_confidence, lr_method,
-                left_taken_at, right_taken_at, sort_order,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                left_taken_at, right_taken_at, left_sha256, right_sha256,
+                sort_order, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 label,
@@ -286,6 +343,7 @@ def create_scene(
                 right_original_name,
                 int(offset_x),
                 int(offset_y),
+                round(float(rotation_deg), 2),
                 int(width),
                 int(height),
                 similarity_score,
@@ -294,6 +352,8 @@ def create_scene(
                 lr_method,
                 left_taken_at,
                 right_taken_at,
+                left_sha256,
+                right_sha256,
                 next_sort_order,
                 now,
                 now,
@@ -327,6 +387,7 @@ def update_scene(
     caption: str | None = None,
     offset_x: int | None = None,
     offset_y: int | None = None,
+    rotation_deg: float | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Update editable fields on an existing scene."""
@@ -344,6 +405,9 @@ def update_scene(
     if offset_y is not None:
         fields.append("offset_y = ?")
         values.append(int(offset_y))
+    if rotation_deg is not None:
+        fields.append("rotation_deg = ?")
+        values.append(round(float(rotation_deg), 2))
 
     if not fields:
         return get_scene(scene_id, db_path)
@@ -359,12 +423,15 @@ def update_scene(
 
 
 def swap_scene_lr(scene_id: int, db_path: Path | None = None) -> dict[str, Any] | None:
-    """Swap left and right filenames and original names for a scene."""
+    """Swap left and right files/metadata and negate alignment offsets & rotation."""
     now = utc_now_iso()
     with get_connection(db_path) as conn:
         row = conn.execute("SELECT * FROM scenes WHERE id = ?", (scene_id,)).fetchone()
         if row is None:
             return None
+        new_ox = -int(row["offset_x"] or 0)
+        new_oy = -int(row["offset_y"] or 0)
+        new_rot = round(-float(row["rotation_deg"] or 0.0), 2)
         conn.execute(
             """
             UPDATE scenes
@@ -374,6 +441,11 @@ def swap_scene_lr(scene_id: int, db_path: Path | None = None) -> dict[str, Any] 
                 right_original_name = ?,
                 left_taken_at = ?,
                 right_taken_at = ?,
+                left_sha256 = ?,
+                right_sha256 = ?,
+                offset_x = ?,
+                offset_y = ?,
+                rotation_deg = ?,
                 updated_at = ?
             WHERE id = ?
             """,
@@ -384,6 +456,11 @@ def swap_scene_lr(scene_id: int, db_path: Path | None = None) -> dict[str, Any] 
                 row["left_original_name"],
                 row["right_taken_at"],
                 row["left_taken_at"],
+                row["right_sha256"],
+                row["left_sha256"],
+                new_ox,
+                new_oy,
+                new_rot,
                 now,
                 scene_id,
             ),
@@ -393,10 +470,13 @@ def swap_scene_lr(scene_id: int, db_path: Path | None = None) -> dict[str, Any] 
 
 
 def reset_all_offsets(db_path: Path | None = None) -> list[dict[str, Any]]:
-    """Reset offset_x and offset_y to 0 on all scenes."""
+    """Reset offset_x, offset_y, and rotation_deg to 0 on all scenes."""
     now = utc_now_iso()
     with get_connection(db_path) as conn:
-        conn.execute("UPDATE scenes SET offset_x = 0, offset_y = 0, updated_at = ?", (now,))
+        conn.execute(
+            "UPDATE scenes SET offset_x = 0, offset_y = 0, rotation_deg = 0.0, updated_at = ?",
+            (now,),
+        )
     return list_scenes(db_path)
 
 
@@ -473,6 +553,85 @@ def count_media_references(filename: str, db_path: Path | None = None) -> int:
         return int(row["cnt"])
 
 
+def find_existing_checksums(
+    checksums: set[str], db_path: Path | None = None
+) -> set[str]:
+    """Return subset of checksums already present in scenes or unpaired_images."""
+    clean = [c for c in checksums if c]
+    if not clean:
+        return set()
+    placeholders = ",".join("?" for _ in clean)
+    found: set[str] = set()
+    with get_connection(db_path) as conn:
+        rows_l = conn.execute(
+            f"SELECT left_sha256 AS sha FROM scenes WHERE left_sha256 IN ({placeholders})",
+            clean,
+        ).fetchall()
+        rows_r = conn.execute(
+            f"SELECT right_sha256 AS sha FROM scenes WHERE right_sha256 IN ({placeholders})",
+            clean,
+        ).fetchall()
+        rows_u = conn.execute(
+            f"SELECT sha256 AS sha FROM unpaired_images WHERE sha256 IN ({placeholders})",
+            clean,
+        ).fetchall()
+        for r in (*rows_l, *rows_r, *rows_u):
+            if r["sha"]:
+                found.add(str(r["sha"]))
+    return found
+
+
+def create_unpaired_image(
+    *,
+    filename: str,
+    original_name: str,
+    sha256: str,
+    width: int = 0,
+    height: int = 0,
+    taken_at: str | None = None,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Insert an unpaired staged image and return its persisted record."""
+    now = utc_now_iso()
+    with get_connection(db_path) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO unpaired_images (
+                filename, original_name, sha256, width, height, taken_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (filename, original_name, sha256, int(width), int(height), taken_at, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM unpaired_images WHERE id = ?", (cursor.lastrowid,)
+        ).fetchone()
+        return dict(row)
+
+
+def list_unpaired_images(db_path: Path | None = None) -> list[dict[str, Any]]:
+    """Return all staged unpaired images ordered newest first."""
+    with get_connection(db_path) as conn:
+        rows = conn.execute("SELECT * FROM unpaired_images ORDER BY id DESC").fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_unpaired_image(item_id: int, db_path: Path | None = None) -> dict[str, Any] | None:
+    """Return a single staged unpaired image or None if missing."""
+    with get_connection(db_path) as conn:
+        row = conn.execute("SELECT * FROM unpaired_images WHERE id = ?", (item_id,)).fetchone()
+        return _row_to_scene(row)
+
+
+def delete_unpaired_image(item_id: int, db_path: Path | None = None) -> dict[str, Any] | None:
+    """Delete a staged unpaired image record and return it if found."""
+    with get_connection(db_path) as conn:
+        row = conn.execute("SELECT * FROM unpaired_images WHERE id = ?", (item_id,)).fetchone()
+        if row is None:
+            return None
+        conn.execute("DELETE FROM unpaired_images WHERE id = ?", (item_id,))
+        return dict(row)
+
+
 def insert_log(
     *,
     timestamp: str,
@@ -483,7 +642,7 @@ def insert_log(
     details_json: str | None,
     db_path: Path | None = None,
 ) -> int:
-    """Persist a processing log entry and return its ID."""
+    """Persist a processing log entry and enforce rolling cap of MAX_PROCESSING_LOGS."""
     with get_connection(db_path) as conn:
         cursor = conn.execute(
             """
@@ -492,7 +651,9 @@ def insert_log(
             """,
             (timestamp, run_id, stage, level, message, details_json),
         )
-        return int(cursor.lastrowid)
+        log_id = int(cursor.lastrowid)
+        _prune_logs(conn)
+        return log_id
 
 
 def list_logs(
