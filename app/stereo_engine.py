@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import shutil
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -757,7 +758,7 @@ def save_normalized_image(
     *,
     max_dim: int | None = None,
 ) -> tuple[str, int, int]:
-    """Save an EXIF-transposed, UHD-capped image to dest_dir; return (filename, w, h)."""
+    """Save image at full resolution (or capped if max_dim > 0), transposing EXIF orientation when needed."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     cap_dim = max_dim if max_dim is not None else config.MAX_STORED_IMAGE_DIM
     safe_orig = Path(original_name).name
@@ -772,55 +773,79 @@ def save_normalized_image(
         candidate_name = f"{stem}_{uuid.uuid4().hex[:8]}{ext}"
         dest_path = dest_dir / candidate_name
 
+    copy_verbatim = False
     with Image.open(src_path) as img:
         exif_bytes: bytes | None = None
+        orig_orient = 1
         try:
             exif = img.getexif()
             if exif:
+                orig_orient = int(exif.get(274, 1))
                 exif[274] = 1
                 exif_bytes = exif.tobytes()
         except Exception:
             exif_bytes = None
+            orig_orient = 1
 
-        normalized = ImageOps.exif_transpose(img)
-        w0, h0 = normalized.size
-        if cap_dim > 0 and max(w0, h0) > cap_dim:
-            scale = cap_dim / float(max(w0, h0))
-            new_size = (max(1, int(round(w0 * scale))), max(1, int(round(h0 * scale))))
-            normalized = normalized.resize(new_size, Image.Resampling.LANCZOS)
+        w0, h0 = img.size
+        needs_resize = cap_dim > 0 and max(w0, h0) > cap_dim
+        if orig_orient == 1 and not needs_resize and Path(safe_orig).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+            copy_verbatim = True
+            width, height = w0, h0
+        else:
+            normalized = ImageOps.exif_transpose(img)
+            nw, nh = normalized.size
+            if cap_dim > 0 and max(nw, nh) > cap_dim:
+                scale = cap_dim / float(max(nw, nh))
+                new_size = (max(1, int(round(nw * scale))), max(1, int(round(nh * scale))))
+                normalized = normalized.resize(new_size, Image.Resampling.LANCZOS)
 
-        if ext in {".jpg", ".jpeg"}:
-            out_img = normalized.convert("RGB")
-            if exif_bytes:
-                try:
+            if ext in {".jpg", ".jpeg"}:
+                out_img = normalized.convert("RGB")
+                if exif_bytes:
+                    try:
+                        out_img.save(
+                            dest_path,
+                            format="JPEG",
+                            quality=95,
+                            subsampling=0,
+                            optimize=True,
+                            progressive=True,
+                            exif=exif_bytes,
+                        )
+                    except Exception:
+                        out_img.save(
+                            dest_path,
+                            format="JPEG",
+                            quality=95,
+                            subsampling=0,
+                            optimize=True,
+                            progressive=True,
+                        )
+                else:
                     out_img.save(
                         dest_path,
                         format="JPEG",
-                        quality=88,
+                        quality=95,
+                        subsampling=0,
                         optimize=True,
                         progressive=True,
-                        exif=exif_bytes,
                     )
-                except Exception:
-                    out_img.save(
-                        dest_path, format="JPEG", quality=88, optimize=True, progressive=True
-                    )
+            elif ext == ".webp":
+                out_img = normalized.convert("RGB")
+                if exif_bytes:
+                    try:
+                        out_img.save(dest_path, format="WEBP", quality=95, exif=exif_bytes)
+                    except Exception:
+                        out_img.save(dest_path, format="WEBP", quality=95)
+                else:
+                    out_img.save(dest_path, format="WEBP", quality=95)
             else:
-                out_img.save(
-                    dest_path, format="JPEG", quality=88, optimize=True, progressive=True
-                )
-        elif ext == ".webp":
-            out_img = normalized.convert("RGB")
-            if exif_bytes:
-                try:
-                    out_img.save(dest_path, format="WEBP", quality=88, exif=exif_bytes)
-                except Exception:
-                    out_img.save(dest_path, format="WEBP", quality=88)
-            else:
-                out_img.save(dest_path, format="WEBP", quality=88)
-        else:
-            out_img = normalized.convert("RGBA" if normalized.mode in ("RGBA", "LA") else "RGB")
-            out_img.save(dest_path, format="PNG")
-        width, height = out_img.size
+                out_img = normalized.convert("RGBA" if normalized.mode in ("RGBA", "LA") else "RGB")
+                out_img.save(dest_path, format="PNG")
+            width, height = out_img.size
+
+    if copy_verbatim:
+        shutil.copy2(src_path, dest_path)
 
     return candidate_name, width, height

@@ -7,4 +7,9 @@ if [[ ! -x ".venv/bin/uvicorn" ]]; then
   exit 1
 fi
 
-exec .venv/bin/uvicorn app.main:app --reload --port 8000
+ROOT_PATH_ARGS=()
+if [[ -n "${ROOT_PATH:-}" ]]; then
+  ROOT_PATH_ARGS=(--root-path "$ROOT_PATH")
+fi
+
+exec .venv/bin/uvicorn app.main:app --reload --host 0.0.0.0 --port 10000 --proxy-headers "${ROOT_PATH_ARGS[@]}"

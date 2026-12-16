@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import uuid
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +27,72 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Stereoscapes", version="0.1.0", lifespan=lifespan)
+_current_root_path: ContextVar[str] = ContextVar("stereoscapes_root_path", default="")
+
+
+def _normalize_prefix(value: str) -> str:
+    cleaned = (value or "").strip().strip("/")
+    return f"/{cleaned}" if cleaned else ""
+
+
+class ReverseProxyPrefixMiddleware:
+    """Auto-detect reverse-proxy subpath (X-Forwarded-Prefix / X-Script-Name / root_path)."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        header_prefix = ""
+        for raw_k, raw_v in scope.get("headers") or ():
+            k = raw_k.decode("latin-1").lower()
+            if k in ("x-forwarded-prefix", "x-script-name"):
+                val = raw_v.decode("latin-1").split(",")[0].strip()
+                if val:
+                    header_prefix = val
+                    break
+
+        prefix = _normalize_prefix(
+            header_prefix or str(scope.get("root_path") or "") or os.environ.get("ROOT_PATH", "")
+        )
+        if prefix or scope.get("root_path"):
+            scope = dict(scope)
+            # Keep Starlette routing/Mount("/static") consistent on stripped paths by clearing
+            # downstream root_path while preserving detected prefix in _current_root_path.
+            scope["root_path"] = ""
+            if prefix:
+                path = str(scope.get("path") or "")
+                if path == prefix:
+                    scope["path"] = "/"
+                    scope["raw_path"] = b"/"
+                elif path.startswith(f"{prefix}/"):
+                    stripped = path[len(prefix) :] or "/"
+                    scope["path"] = stripped
+                    raw_path = scope.get("raw_path")
+                    if isinstance(raw_path, (bytes, bytearray)):
+                        prefix_bytes = prefix.encode("latin-1")
+                        if bytes(raw_path).startswith(prefix_bytes):
+                            rem = bytes(raw_path)[len(prefix_bytes) :]
+                            scope["raw_path"] = rem if rem.startswith(b"/") else b"/" + rem
+                        else:
+                            scope["raw_path"] = stripped.encode("utf-8", "ignore")
+
+        token = _current_root_path.set(prefix)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            _current_root_path.reset(token)
+
+
+app = FastAPI(
+    title="Stereoscapes",
+    version="0.1.0",
+    lifespan=lifespan,
+    root_path=_normalize_prefix(os.environ.get("ROOT_PATH", "")),
+)
 
 config.ensure_directories()
 config.STATIC_DIR.mkdir(parents=True, exist_ok=True)
@@ -35,9 +102,13 @@ app.mount("/static", StaticFiles(directory=str(config.STATIC_DIR)), name="static
 @app.middleware("http")
 async def add_no_cache_headers(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path == "/" or request.url.path.startswith("/static/"):
+    route_path = str(request.scope.get("path") or request.url.path)
+    if route_path == "/" or route_path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     return response
+
+
+app.add_middleware(ReverseProxyPrefixMiddleware)
 
 
 class SceneUpdatePayload(BaseModel):
@@ -78,17 +149,19 @@ def _is_allowed_image(filename: str) -> bool:
 
 
 def _serialize_scene(scene: dict[str, Any]) -> dict[str, Any]:
+    prefix = _current_root_path.get()
     return {
         **scene,
-        "left_url": f"/media/{scene['left_filename']}",
-        "right_url": f"/media/{scene['right_filename']}",
+        "left_url": f"{prefix}/media/{scene['left_filename']}",
+        "right_url": f"{prefix}/media/{scene['right_filename']}",
     }
 
 
 def _serialize_unpaired(item: dict[str, Any]) -> dict[str, Any]:
+    prefix = _current_root_path.get()
     return {
         **item,
-        "url": f"/unpaired/{item['filename']}",
+        "url": f"{prefix}/unpaired/{item['filename']}",
     }
 
 

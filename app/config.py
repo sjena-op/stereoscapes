@@ -15,7 +15,7 @@ DB_PATH: Path = DATA_DIR / "stereoscapes.db"
 STATIC_DIR: Path = Path(__file__).resolve().parent / "static"
 
 ALLOWED_IMAGE_EXTENSIONS: set[str] = {".jpg", ".jpeg", ".png", ".webp"}
-MAX_STORED_IMAGE_DIM: int = 2160
+MAX_STORED_IMAGE_DIM: int = 0  # 0 preserves full original resolution
 MAX_PROCESSING_LOGS: int = 1000
 
 DEFAULT_SETTINGS: dict[str, Any] = {
