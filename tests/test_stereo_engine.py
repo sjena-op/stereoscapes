@@ -149,20 +149,25 @@ def test_sliding_window_prevents_far_apart_pairing(isolated_env, tmp_path: Path)
     assert {u.original_name for u in unpaired} == {"20261129_150000.jpg", "20261129_170000.jpg"}
 
 
-def test_uhd_compression_downscales_oversized_image(isolated_env, tmp_path: Path) -> None:
-    # Create an oversized 4500x3000 JPEG (> 2160px UHD long-edge cap)
+def test_full_resolution_preserved_by_default_and_optional_cap(isolated_env, tmp_path: Path) -> None:
+    assert config.MAX_STORED_IMAGE_DIM == 0
     large = Image.new("RGB", (4500, 3000), color=(40, 110, 180))
-    src = tmp_path / "oversized_4500x3000.jpg"
-    large.save(src, format="JPEG", quality=90)
+    src = tmp_path / "fullres_4500x3000.jpg"
+    large.save(src, format="JPEG", quality=92)
 
     filename, w, h = stereo_engine.save_normalized_image(
-        src, isolated_env["media_dir"], "oversized_4500x3000.jpg"
+        src, isolated_env["media_dir"], "fullres_4500x3000.jpg"
     )
     out_path = isolated_env["media_dir"] / filename
-    assert (w, h) == (2160, 1440)
-    with Image.open(out_path) as saved:
+    assert (w, h) == (4500, 3000)
+    assert out_path.read_bytes() == src.read_bytes()
+
+    capped_name, cw, ch = stereo_engine.save_normalized_image(
+        src, isolated_env["media_dir"], "capped_4500x3000.jpg", max_dim=2160
+    )
+    assert (cw, ch) == (2160, 1440)
+    with Image.open(isolated_env["media_dir"] / capped_name) as saved:
         assert saved.size == (2160, 1440)
-        assert max(saved.size) <= config.MAX_STORED_IMAGE_DIM
 
 
 def test_rotation_and_alignment_estimation(isolated_env, tmp_path: Path) -> None:
@@ -434,3 +439,47 @@ def test_legacy_db_migration_and_sha_backfill(isolated_env) -> None:
     assert scenes[0]["right_taken_at"] == "2026-11-30T13:09:50"
     assert len(scenes[0]["left_sha256"]) == 64
     assert len(scenes[0]["right_sha256"]) == 64
+
+
+def test_reverse_proxy_subpath_prefix(isolated_env) -> None:
+    f1, f2 = _make_synthetic_stereo_pair(seed=123)
+    with TestClient(main.app) as client:
+        # 1. HTML references relative static paths and detects base subpath
+        r_html = client.get("/")
+        assert r_html.status_code == 200
+        html = r_html.text
+        assert "__STEREOSCAPES_BASE__" in html
+        assert 'href="static/styles.css' in html
+        assert 'src="static/app.js' in html
+        assert 'href="static/assets/favicon.png' in html
+        assert 'src="static/assets/logo.png' in html
+
+        # 2. Stripped path with X-Forwarded-Prefix: /vr
+        headers = {"X-Forwarded-Prefix": "/vr"}
+        assert client.get("/api/health", headers=headers).status_code == 200
+        r_css = client.get("/static/styles.css", headers=headers)
+        assert r_css.status_code == 200
+        assert "no-cache" in r_css.headers.get("cache-control", "")
+
+        # 3. Unstripped path with prefix /vr
+        assert client.get("/vr", headers=headers).status_code == 200
+        assert client.get("/vr/api/health", headers=headers).status_code == 200
+        r_css_vr = client.get("/vr/static/styles.css", headers=headers)
+        assert r_css_vr.status_code == 200
+        assert "no-cache" in r_css_vr.headers.get("cache-control", "")
+
+        # 4. Uploaded scene URLs honor detected reverse-proxy prefix
+        r_upload = client.post(
+            "/vr/api/upload/bulk",
+            headers=headers,
+            files=[
+                ("files", ("20261201_100000.jpg", f1, "image/jpeg")),
+                ("files", ("20261201_100003.jpg", f2, "image/jpeg")),
+            ],
+        )
+        assert r_upload.status_code == 200
+        scene = r_upload.json()["created_scenes"][0]
+        assert scene["left_url"].startswith("/vr/media/")
+        assert scene["right_url"].startswith("/vr/media/")
+        assert client.get(scene["left_url"], headers=headers).status_code == 200
+
