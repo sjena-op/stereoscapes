@@ -1,11 +1,31 @@
 (() => {
   const UI_PREFS_STORAGE_KEY = "stereoscapes.uiPrefs.v1";
+  // Samsung Galaxy S24 5G 6.2" screen: 2340px @ 416 PPI -> ~142.9 mm active landscape width
+  const S24_LANDSCAPE_WIDTH_MM = 142.9;
+
+  const BASE_PATH = (
+    typeof window.__STEREOSCAPES_BASE__ === "string"
+      ? window.__STEREOSCAPES_BASE__
+      : (window.location.pathname || "/").replace(/\/[^/]*$/, "")
+  ).replace(/\/+$/, "");
+
+  function withBase(path) {
+    if (!path) return path;
+    if (/^(?:https?:|data:|blob:)/i.test(path)) return path;
+    if (BASE_PATH && (path === BASE_PATH || path.startsWith(`${BASE_PATH}/`))) {
+      return path;
+    }
+    const normalized = path.startsWith("/") ? path : `/${path}`;
+    return `${BASE_PATH}${normalized}`;
+  }
 
   const state = {
     scenes: [],
     viewingMode: "parallel",
+    hasLocalViewingMode: false,
     referenceWidthPx: 1000,
     pairGap: 8,
+    vrCenterDistMm: 60,
     masterZoom: 100,
     exifSortDirection: "asc",
     overlays: {
@@ -23,6 +43,9 @@
     seqLeftPreviewUrl: null,
     seqRightPreviewUrl: null,
     fsSceneId: null,
+    fsWasNativeFullscreen: false,
+    vrSliderMode: "view", // "view" (Zoom | Gap), "align" (H | V), "rot" (Rot | Gap)
+    vrToastTimer: null,
     dragSceneId: null,
     settingsFeedbackTimer: null,
     saveTimers: new Map(),
@@ -32,6 +55,12 @@
   // ---------- Helpers ----------
   function $(id) {
     return document.getElementById(id);
+  }
+
+  function isPhoneLandscape() {
+    return window.matchMedia(
+      "(orientation: landscape) and (max-height: 540px) and (pointer: coarse), (orientation: landscape) and (max-height: 500px) and (max-width: 960px)"
+    ).matches;
   }
 
   function escapeHtml(str) {
@@ -51,6 +80,11 @@
     const n = Number(val) || 0;
     const fixed = Math.abs(n) < 0.05 ? 0 : n;
     return `${fixed > 0 ? "+" : ""}${fixed.toFixed(1)}°`;
+  }
+
+  function formatMm(val) {
+    const n = Number(val) || 60;
+    return Number.isInteger(n) ? `${n}mm` : `${n.toFixed(1)}mm`;
   }
 
   function formatExifTime(isoStr) {
@@ -73,8 +107,10 @@
   function saveUiPrefs() {
     try {
       const prefs = {
+        viewingMode: state.viewingMode,
         masterZoom: state.masterZoom,
         pairGap: state.pairGap,
+        vrCenterDistMm: state.vrCenterDistMm,
         showGuides: state.showGuides,
         overlays: {
           eye: Boolean(state.overlays.eye),
@@ -94,11 +130,19 @@
       if (!raw) return;
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== "object") return;
+      if (parsed.viewingMode === "parallel" || parsed.viewingMode === "cross") {
+        state.viewingMode = parsed.viewingMode;
+        state.hasLocalViewingMode = true;
+      }
       if (Number.isFinite(Number(parsed.masterZoom))) {
         state.masterZoom = Math.max(25, Math.min(100, Number(parsed.masterZoom)));
       }
       if (Number.isFinite(Number(parsed.pairGap))) {
         state.pairGap = Math.max(0, Math.min(48, Number(parsed.pairGap)));
+      }
+      if (Number.isFinite(Number(parsed.vrCenterDistMm))) {
+        const clampedMm = Math.max(40, Math.min(75, Number(parsed.vrCenterDistMm)));
+        state.vrCenterDistMm = Math.round(clampedMm * 2) / 2;
       }
       if (typeof parsed.showGuides === "boolean") {
         state.showGuides = parsed.showGuides;
@@ -128,8 +172,9 @@
     document.documentElement.style.setProperty("--pair-zoom", String(clamped));
     $("masterZoomSlider").value = String(clamped);
     $("masterZoomVal").textContent = `${clamped}%`;
-    $("fsZoomSlider").value = String(clamped);
-    $("fsZoomVal").textContent = `${clamped}%`;
+    if ($("fsZoomSlider")) $("fsZoomSlider").value = String(clamped);
+    if ($("fsZoomVal")) $("fsZoomVal").textContent = `${clamped}%`;
+    syncMobileRailControls();
     if (persist) saveUiPrefs();
     if (state.fsSceneId !== null) {
       const fsScene = state.scenes.find((s) => s.id === state.fsSceneId);
@@ -159,6 +204,134 @@
       const fsScene = state.scenes.find((s) => s.id === state.fsSceneId);
       if (fsScene) layoutFullscreenSlots(fsScene);
       refreshAllAlignments();
+    }
+  }
+
+  function setVrCenterDistMm(val, persist = true) {
+    const num = Number(val);
+    const clamped = Math.max(40, Math.min(75, Number.isFinite(num) ? num : 60));
+    const rounded = Math.round(clamped * 2) / 2;
+    state.vrCenterDistMm = rounded;
+    syncMobileRailControls();
+    if (persist) saveUiPrefs();
+    if (state.fsSceneId !== null) {
+      const fsScene = state.scenes.find((s) => s.id === state.fsSceneId);
+      if (fsScene) layoutFullscreenSlots(fsScene);
+      refreshAllAlignments();
+    }
+  }
+
+  function positionVrToasts() {
+    const toastL = $("fsVrToastLeft");
+    const toastR = $("fsVrToastRight");
+    const slotL = $("fsSlotLeft");
+    const slotR = $("fsSlotRight");
+    if (!toastL || !toastR || !slotL || !slotR || state.fsSceneId === null || !isPhoneLandscape()) {
+      return;
+    }
+    const rectL = slotL.getBoundingClientRect();
+    const rectR = slotR.getBoundingClientRect();
+    if (rectL.width <= 0 || rectR.width <= 0) return;
+
+    const topPx = `${Math.max(6, rectL.top - 26).toFixed(1)}px`;
+    toastL.style.left = `${(rectL.left + rectL.width / 2).toFixed(1)}px`;
+    toastL.style.top = topPx;
+    toastR.style.left = `${(rectR.left + rectR.width / 2).toFixed(1)}px`;
+    toastR.style.top = topPx;
+  }
+
+  function hideVrToasts() {
+    if (state.vrToastTimer) {
+      clearTimeout(state.vrToastTimer);
+      state.vrToastTimer = null;
+    }
+    if ($("fsVrToastLeft")) $("fsVrToastLeft").classList.remove("is-visible");
+    if ($("fsVrToastRight")) $("fsVrToastRight").classList.remove("is-visible");
+  }
+
+  function showVrToast(message, durationMs = 1800) {
+    if (state.fsSceneId === null || !isPhoneLandscape()) return;
+    const toastL = $("fsVrToastLeft");
+    const toastR = $("fsVrToastRight");
+    if (!toastL || !toastR) return;
+    if (state.vrToastTimer) {
+      clearTimeout(state.vrToastTimer);
+      state.vrToastTimer = null;
+    }
+    toastL.textContent = message;
+    toastR.textContent = message;
+    positionVrToasts();
+    toastL.classList.add("is-visible");
+    toastR.classList.add("is-visible");
+    state.vrToastTimer = setTimeout(() => {
+      hideVrToasts();
+    }, durationMs);
+  }
+
+  function syncMobileRailControls(sceneOverride = null) {
+    const leftSlider = $("fsMobileZoomSlider");
+    const rightSlider = $("fsMobileGapSlider");
+    const leftLabel = $("fsMobileLeftLabel");
+    const rightLabel = $("fsMobileRightLabel");
+    const leftVal = $("fsMobileZoomVal");
+    const rightVal = $("fsMobileGapVal");
+    if (!leftSlider || !rightSlider) return;
+
+    const scene =
+      sceneOverride ||
+      (state.fsSceneId !== null ? state.scenes.find((s) => s.id === state.fsSceneId) : null);
+    const ox = scene ? Number(scene.offset_x) || 0 : 0;
+    const oy = scene ? Number(scene.offset_y) || 0 : 0;
+    const rot = scene ? Number(scene.rotation_deg) || 0 : 0;
+
+    if (state.vrSliderMode === "align") {
+      if (leftLabel) leftLabel.textContent = "H (X)";
+      leftSlider.min = "-200";
+      leftSlider.max = "200";
+      leftSlider.step = "1";
+      leftSlider.value = String(ox);
+      leftSlider.setAttribute("aria-label", "Horizontal alignment X");
+      if (leftVal) leftVal.textContent = formatSignedPx(ox);
+
+      if (rightLabel) rightLabel.textContent = "V (Y)";
+      rightSlider.min = "-200";
+      rightSlider.max = "200";
+      rightSlider.step = "1";
+      rightSlider.value = String(oy);
+      rightSlider.setAttribute("aria-label", "Vertical alignment Y");
+      if (rightVal) rightVal.textContent = formatSignedPx(oy);
+    } else if (state.vrSliderMode === "rot") {
+      if (leftLabel) leftLabel.textContent = "Rot";
+      leftSlider.min = "-5";
+      leftSlider.max = "5";
+      leftSlider.step = "0.1";
+      leftSlider.value = String(rot);
+      leftSlider.setAttribute("aria-label", "Roll rotation in degrees");
+      if (leftVal) leftVal.textContent = formatSignedDeg(rot);
+
+      if (rightLabel) rightLabel.textContent = "Gap";
+      rightSlider.min = "40";
+      rightSlider.max = "75";
+      rightSlider.step = "0.5";
+      rightSlider.value = String(state.vrCenterDistMm);
+      rightSlider.setAttribute("aria-label", "Center to center distance in millimeters");
+      if (rightVal) rightVal.textContent = formatMm(state.vrCenterDistMm);
+    } else {
+      if (leftLabel) leftLabel.textContent = "Zoom";
+      leftSlider.min = "25";
+      leftSlider.max = "100";
+      leftSlider.step = "1";
+      leftSlider.value = String(state.masterZoom);
+      leftSlider.setAttribute("aria-label", "Zoom");
+      if (leftVal) leftVal.textContent = `${state.masterZoom}%`;
+
+      if (rightLabel) rightLabel.textContent = "Gap";
+      rightSlider.min = "40";
+      rightSlider.max = "75";
+      rightSlider.step = "0.5";
+      rightSlider.value = String(state.vrCenterDistMm);
+      rightSlider.setAttribute("aria-label", "Center to center distance in millimeters");
+      if (rightVal) rightVal.textContent = formatMm(state.vrCenterDistMm);
     }
   }
 
@@ -213,7 +386,7 @@
   }
 
   async function apiFetch(url, options = {}) {
-    const resp = await fetch(url, options);
+    const resp = await fetch(withBase(url), options);
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       throw new Error(data.detail || `Request failed (${resp.status})`);
@@ -264,27 +437,16 @@
     fsBtn.classList.toggle("is-cross", isCross);
   }
 
-  async function toggleGlobalViewingMode() {
-    const nextMode = state.viewingMode === "parallel" ? "cross" : "parallel";
-    try {
-      const data = await apiFetch("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ viewing_mode: nextMode }),
-      });
-      state.viewingMode = data.settings.viewing_mode;
-      updateViewingModeUI();
-      renderGallery();
-      triggerSwapFlash();
-      if (state.fsSceneId !== null) {
-        renderFullscreenScene();
-      }
-      if ($("tab-logs").classList.contains("active")) {
-        loadSettingsForm();
-        loadLogsTable();
-      }
-    } catch (err) {
-      alert(`Failed to toggle viewing mode: ${err.message}`);
+  function toggleGlobalViewingMode() {
+    state.viewingMode = state.viewingMode === "parallel" ? "cross" : "parallel";
+    state.hasLocalViewingMode = true;
+    saveUiPrefs();
+    updateViewingModeUI();
+    if ($("cfgViewingMode")) $("cfgViewingMode").value = state.viewingMode;
+    renderGallery();
+    triggerSwapFlash();
+    if (state.fsSceneId !== null) {
+      renderFullscreenScene();
     }
   }
 
@@ -296,14 +458,14 @@
       return {
         leftSlot: {
           eye: "R",
-          url: scene.right_url,
+          url: withBase(scene.right_url),
           name: scene.right_original_name,
           takenAt: scene.right_taken_at,
           isRightEye: true,
         },
         rightSlot: {
           eye: "L",
-          url: scene.left_url,
+          url: withBase(scene.left_url),
           name: scene.left_original_name,
           takenAt: scene.left_taken_at,
           isRightEye: false,
@@ -313,14 +475,14 @@
     return {
       leftSlot: {
         eye: "L",
-        url: scene.left_url,
+        url: withBase(scene.left_url),
         name: scene.left_original_name,
         takenAt: scene.left_taken_at,
         isRightEye: false,
       },
       rightSlot: {
         eye: "R",
-        url: scene.right_url,
+        url: withBase(scene.right_url),
         name: scene.right_original_name,
         takenAt: scene.right_taken_at,
         isRightEye: true,
@@ -368,23 +530,48 @@
     const slotR = $("fsSlotRight");
     if (!vp || !slotL || !slotR || !scene) return;
 
-    const rawW = Math.max(0, vp.clientWidth - 28);
-    const rawH = Math.max(0, vp.clientHeight - 16);
+    const vpStyle = getComputedStyle(vp);
+    const padX = (parseFloat(vpStyle.paddingLeft) || 0) + (parseFloat(vpStyle.paddingRight) || 0);
+    const padY = (parseFloat(vpStyle.paddingTop) || 0) + (parseFloat(vpStyle.paddingBottom) || 0);
+    const rawW = Math.max(0, vp.clientWidth - padX);
+    const rawH = Math.max(0, vp.clientHeight - padY);
     if (rawW <= 0 || rawH <= 0) return;
 
     const zoomFrac = Math.max(0.25, Math.min(1.0, (state.masterZoom || 100) / 100));
-    const availW = rawW * zoomFrac;
-    const availH = rawH * zoomFrac;
-    const gap = Math.max(0, Number(state.pairGap) || 0);
-
-    const maxSlotW = Math.max(40, (availW - gap) / 2);
     const aspect = scene.width > 0 && scene.height > 0 ? scene.width / scene.height : 4 / 3;
+    let slotW;
+    let slotH;
 
-    let slotW = maxSlotW;
-    let slotH = slotW / aspect;
-    if (slotH > availH) {
-      slotH = availH;
-      slotW = slotH * aspect;
+    if (isPhoneLandscape()) {
+      const screenLongCssPx = Math.max(window.screen.width || 0, window.screen.height || 0, vp.clientWidth);
+      const pxPerMm = screenLongCssPx / S24_LANDSCAPE_WIDTH_MM;
+      const targetCenterDistPx = Math.max(40, (Number(state.vrCenterDistMm) || 60) * pxPerMm);
+      const centerDistPx = Math.min(targetCenterDistPx, Math.max(40, rawW - 40));
+      const maxSlotW = Math.max(40, Math.min(centerDistPx, rawW - centerDistPx));
+      const availW = maxSlotW * zoomFrac;
+      const availH = rawH * zoomFrac;
+
+      slotW = availW;
+      slotH = slotW / aspect;
+      if (slotH > availH) {
+        slotH = availH;
+        slotW = slotH * aspect;
+      }
+      const edgeGap = Math.max(0, centerDistPx - slotW);
+      vp.style.gap = `${edgeGap.toFixed(1)}px`;
+    } else {
+      vp.style.gap = "";
+      const availW = rawW * zoomFrac;
+      const availH = rawH * zoomFrac;
+      const gap = Math.max(0, Number(state.pairGap) || 0);
+
+      const maxSlotW = Math.max(40, (availW - gap) / 2);
+      slotW = maxSlotW;
+      slotH = slotW / aspect;
+      if (slotH > availH) {
+        slotH = availH;
+        slotW = slotH * aspect;
+      }
     }
 
     const wPx = `${slotW.toFixed(1)}px`;
@@ -393,6 +580,7 @@
     slotL.style.height = hPx;
     slotR.style.width = wPx;
     slotR.style.height = hPx;
+    positionVrToasts();
   }
 
   function refreshAllAlignments() {
@@ -595,7 +783,7 @@
       const badgeText = selIdx === 0 ? "L" : selIdx === 1 ? "R" : "";
 
       li.innerHTML = `
-        <img class="unpaired-thumb" src="${escapeHtml(item.url)}" alt="${escapeHtml(item.original_name)}" loading="lazy" decoding="async" />
+        <img class="unpaired-thumb" src="${escapeHtml(withBase(item.url))}" alt="${escapeHtml(item.original_name)}" loading="lazy" decoding="async" />
         <div class="unpaired-meta">
           <strong>${escapeHtml(item.original_name)}</strong>
           <span>${escapeHtml([dimLabel, takenLabel].filter(Boolean).join(" · "))}</span>
@@ -697,7 +885,9 @@
   async function loadScenes() {
     const data = await apiFetch("/api/scenes");
     state.scenes = data.scenes || [];
-    state.viewingMode = data.viewing_mode || "parallel";
+    if (!state.hasLocalViewingMode) {
+      state.viewingMode = data.viewing_mode || "parallel";
+    }
     state.referenceWidthPx = data.reference_width_px || 1000;
     $("galleryCountBadge").textContent = String(state.scenes.length);
     $("galleryFullscreenBtn").disabled = state.scenes.length === 0;
@@ -1165,6 +1355,7 @@
   // ---------- Fullscreen Modal ----------
   function openFullscreen(sceneId) {
     state.fsSceneId = sceneId;
+    state.fsWasNativeFullscreen = false;
     const modal = $("fullscreenModal");
     modal.classList.remove("hidden");
     renderFullscreenScene();
@@ -1175,6 +1366,8 @@
 
   function closeFullscreen() {
     state.fsSceneId = null;
+    state.fsWasNativeFullscreen = false;
+    hideVrToasts();
     $("fullscreenModal").classList.add("hidden");
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
@@ -1207,6 +1400,7 @@
     $("fsZoomVal").textContent = `${state.masterZoom}%`;
     $("fsGapSlider").value = String(state.pairGap);
     $("fsGapVal").textContent = String(state.pairGap);
+    syncMobileRailControls(scene);
     syncGuidesUI();
 
     const ox = Number(scene.offset_x) || 0;
@@ -1250,6 +1444,7 @@
       }
     }
     applyAlignmentToPair($("fsSlotLeft"), $("fsSlotRight"), scene);
+    syncMobileRailControls(scene);
     if (!updateSceneCardInPlace(scene)) {
       renderGallery();
     }
@@ -1264,11 +1459,56 @@
     const nextIdx = (baseIdx + delta + pool.length) % pool.length;
     state.fsSceneId = pool[nextIdx].id;
     renderFullscreenScene();
+    if (isPhoneLandscape()) {
+      showVrToast(`${nextIdx + 1}/${pool.length} · ${pool[nextIdx].label}`);
+    }
+  }
+
+  async function handleVrCornerDoubleTap(corner) {
+    if (state.fsSceneId === null) return;
+    if (corner === "top-left") {
+      const order = ["view", "align", "rot"];
+      const next = order[(order.indexOf(state.vrSliderMode) + 1) % order.length];
+      state.vrSliderMode = next;
+      syncMobileRailControls();
+      const labels = {
+        view: "Sliders: Zoom | Gap",
+        align: "Sliders: H (X) | V (Y)",
+        rot: "Sliders: Rot (°) | Gap",
+      };
+      showVrToast(labels[next]);
+    } else if (corner === "top-right") {
+      showVrToast("Auto-Aligning...", 3000);
+      try {
+        const res = await apiFetch(`/api/scenes/${state.fsSceneId}/auto-align`, { method: "POST" });
+        const idx = state.scenes.findIndex((s) => s.id === state.fsSceneId);
+        const updatedScene = idx !== -1 ? Object.assign(state.scenes[idx], res.scene) : res.scene;
+        renderFullscreenScene();
+        if (!updateSceneCardInPlace(updatedScene, "Auto-aligned")) {
+          renderGallery();
+        }
+        showVrToast(
+          `Aligned: X ${formatSignedPx(updatedScene.offset_x)}, Y ${formatSignedPx(updatedScene.offset_y)}, ${formatSignedDeg(updatedScene.rotation_deg)}`
+        );
+      } catch (_) {
+        showVrToast("Auto-Align failed");
+      }
+    } else if (corner === "bottom-left") {
+      stepFullscreenScene(-1);
+    } else if (corner === "bottom-right") {
+      stepFullscreenScene(1);
+    }
   }
 
   // ---------- Logs & Config Tab ----------
-  function applySettingsToStateAndForm(s) {
-    state.viewingMode = s.viewing_mode || "parallel";
+  function applySettingsToStateAndForm(s, { forceViewingMode = false } = {}) {
+    if (forceViewingMode || !state.hasLocalViewingMode) {
+      state.viewingMode = s.viewing_mode || "parallel";
+    }
+    if (forceViewingMode) {
+      state.hasLocalViewingMode = true;
+      saveUiPrefs();
+    }
     state.referenceWidthPx = s.reference_width_px || 1000;
     state.animationsEnabled = s.animations_enabled !== false;
     $("cfgViewingMode").value = state.viewingMode;
@@ -1308,7 +1548,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      applySettingsToStateAndForm(data.settings);
+      applySettingsToStateAndForm(data.settings, { forceViewingMode: true });
       renderGallery();
       showSettingsFeedback("Settings saved");
       loadLogsTable();
@@ -1444,8 +1684,35 @@
     });
     $("masterZoomSlider").addEventListener("input", (e) => setMasterZoom(e.target.value));
     $("fsZoomSlider").addEventListener("input", (e) => setMasterZoom(e.target.value));
+    if ($("fsMobileZoomSlider")) {
+      $("fsMobileZoomSlider").addEventListener("input", (e) => {
+        const val = e.target.value;
+        if (state.vrSliderMode === "align") {
+          updateFullscreenAxis("x", val);
+          showVrToast(`H (X): ${formatSignedPx(val)}`);
+        } else if (state.vrSliderMode === "rot") {
+          updateFullscreenAxis("rot", val);
+          showVrToast(`Rot: ${formatSignedDeg(val)}`);
+        } else {
+          setMasterZoom(val);
+          showVrToast(`Zoom: ${state.masterZoom}%`);
+        }
+      });
+    }
     $("pairGapSlider").addEventListener("input", (e) => setPairGap(e.target.value));
     $("fsGapSlider").addEventListener("input", (e) => setPairGap(e.target.value));
+    if ($("fsMobileGapSlider")) {
+      $("fsMobileGapSlider").addEventListener("input", (e) => {
+        const val = e.target.value;
+        if (state.vrSliderMode === "align") {
+          updateFullscreenAxis("y", val);
+          showVrToast(`V (Y): ${formatSignedPx(val)}`);
+        } else {
+          setVrCenterDistMm(val);
+          showVrToast(`Gap: ${formatMm(state.vrCenterDistMm)}`);
+        }
+      });
+    }
     $("galleryFullscreenBtn").addEventListener("click", () => {
       const filtered = getFilteredScenes();
       const pool = filtered.length ? filtered : state.scenes;
@@ -1529,6 +1796,69 @@
     $("fsCloseBtn").addEventListener("click", closeFullscreen);
     $("fsPrevBtn").addEventListener("click", () => stepFullscreenScene(-1));
     $("fsNextBtn").addEventListener("click", () => stepFullscreenScene(1));
+    if ($("fsVoiceLeftBtn")) {
+      $("fsVoiceLeftBtn").addEventListener("click", () => stepFullscreenScene(-1));
+    }
+    if ($("fsVoiceRightBtn")) {
+      $("fsVoiceRightBtn").addEventListener("click", () => stepFullscreenScene(1));
+    }
+
+    // Touch swipe & 4-corner double-tap navigation in fullscreen
+    const fsViewport = $("fsViewport");
+    let swipeStart = null;
+    let lastCornerTap = null;
+    fsViewport.addEventListener(
+      "touchstart",
+      (e) => {
+        if (state.fsSceneId === null || e.touches.length !== 1) {
+          swipeStart = null;
+          return;
+        }
+        if (e.target.closest(".fs-side-rail, input, button")) {
+          swipeStart = null;
+          return;
+        }
+        const t = e.touches[0];
+        swipeStart = { x: t.clientX, y: t.clientY, time: Date.now() };
+      },
+      { passive: true }
+    );
+    fsViewport.addEventListener("touchcancel", () => {
+      swipeStart = null;
+    });
+    fsViewport.addEventListener("touchend", (e) => {
+      if (!swipeStart || state.fsSceneId === null || e.changedTouches.length !== 1) {
+        swipeStart = null;
+        return;
+      }
+      const t = e.changedTouches[0];
+      const dx = t.clientX - swipeStart.x;
+      const dy = t.clientY - swipeStart.y;
+      const now = Date.now();
+      const dt = now - swipeStart.time;
+      swipeStart = null;
+      if (dt < 800 && Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+        lastCornerTap = null;
+        stepFullscreenScene(dx < 0 ? 1 : -1);
+        return;
+      }
+      if (isPhoneLandscape() && dt < 300 && Math.hypot(dx, dy) < 24) {
+        const w = window.innerWidth || fsViewport.clientWidth || 1;
+        const h = window.innerHeight || fsViewport.clientHeight || 1;
+        const nx = t.clientX / w;
+        const ny = t.clientY / h;
+        let corner = null;
+        if ((nx <= 0.25 || nx >= 0.75) && (ny <= 0.3 || ny >= 0.7)) {
+          corner = `${ny <= 0.3 ? "top" : "bottom"}-${nx <= 0.25 ? "left" : "right"}`;
+        }
+        if (corner && lastCornerTap && lastCornerTap.corner === corner && now - lastCornerTap.time <= 360) {
+          lastCornerTap = null;
+          handleVrCornerDoubleTap(corner);
+        } else {
+          lastCornerTap = corner ? { corner, time: now } : null;
+        }
+      }
+    });
     $("fsToggleLrBtn").addEventListener("click", () => {
       if (state.fsSceneId !== null) toggleSceneLR(state.fsSceneId);
     });
@@ -1587,8 +1917,16 @@
     });
 
     document.addEventListener("fullscreenchange", () => {
-      if (!document.fullscreenElement && state.fsSceneId !== null) {
+      if (document.fullscreenElement) {
+        state.fsWasNativeFullscreen = true;
         refreshAllAlignments();
+      } else if (state.fsSceneId !== null) {
+        if (state.fsWasNativeFullscreen && isPhoneLandscape()) {
+          closeFullscreen();
+        } else {
+          state.fsWasNativeFullscreen = false;
+          refreshAllAlignments();
+        }
       }
     });
 
@@ -1598,7 +1936,7 @@
       if (!confirm("Reset all gallery and matching settings to their best default values?")) return;
       try {
         const data = await apiFetch("/api/settings/reset", { method: "POST" });
-        applySettingsToStateAndForm(data.settings);
+        applySettingsToStateAndForm(data.settings, { forceViewingMode: true });
         renderGallery();
         showSettingsFeedback("Settings reset to best defaults");
         loadLogsTable();
@@ -1622,6 +1960,9 @@
       syncTopbarHeight();
       refreshAllAlignments();
     });
+    window.addEventListener("orientationchange", () => {
+      requestAnimationFrame(() => refreshAllAlignments());
+    });
   }
 
   // ---------- Init ----------
@@ -1629,8 +1970,10 @@
     bindEvents();
     syncTopbarHeight();
     loadUiPrefs();
+    updateViewingModeUI();
     setMasterZoom(state.masterZoom, false);
     setPairGap(state.pairGap, false);
+    setVrCenterDistMm(state.vrCenterDistMm, false);
     applyOverlayVisibility();
     applyAnimationsSetting();
     syncGuidesUI();

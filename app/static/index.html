@@ -3,16 +3,26 @@
 
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <script>
+    (function () {
+      var p = window.location.pathname || "/";
+      if (!p.endsWith("/") && !/\.[a-z0-9]+$/i.test(p)) {
+        window.location.replace(p + "/" + window.location.search + window.location.hash);
+        return;
+      }
+      window.__STEREOSCAPES_BASE__ = p.replace(/\/[^/]*$/, "").replace(/\/+$/, "");
+    })();
+  </script>
   <title>Stereoscapes — Stereo Photo Gallery &amp; Alignment Studio</title>
-  <link rel="icon" type="image/png" href="/static/assets/favicon.png?v=5" />
-  <link rel="stylesheet" href="/static/styles.css?v=7" />
+  <link rel="icon" type="image/png" href="static/assets/favicon.png?v=5" />
+  <link rel="stylesheet" href="static/styles.css?v=11" />
 </head>
 
 <body>
   <header class="topbar">
     <div class="brand">
-      <img src="/static/assets/logo.png?v=5" alt="Stereoscapes" class="brand-logo" />
+      <img src="static/assets/logo.png?v=5" alt="Stereoscapes" class="brand-logo" />
       <h1 class="sr-only">Stereoscapes</h1>
       <p class="brand-sub">STEREOSCAPES STUDIO</p>
     </div>
@@ -392,21 +402,43 @@
       </div>
     </div>
 
+    <div id="fsMobileZoomRail" class="fs-side-rail fs-side-rail-left">
+      <span id="fsMobileLeftLabel" class="fs-rail-label">Zoom</span>
+      <input id="fsMobileZoomSlider" class="fs-vertical-slider" type="range" min="25" max="100" value="100"
+        aria-label="Zoom" />
+      <strong id="fsMobileZoomVal" class="fs-rail-val">100%</strong>
+    </div>
+
     <div class="fs-viewport" id="fsViewport">
       <div class="stereo-slot fs-slot" id="fsSlotLeft">
         <span class="eye-badge" id="fsBadgeLeft">L</span>
-        <img id="fsImgLeft" alt="Left slot stereo view" draggable="false" />
+        <img id="fsImgLeft" alt="Left slot stereo view" draggable="false" loading="lazy" decoding="async" />
         <span class="slot-filename" id="fsFilenameLeft"></span>
         <span class="slot-exif-time" id="fsExifLeft"></span>
         <div class="align-guide-line"></div>
       </div>
       <div class="stereo-slot fs-slot" id="fsSlotRight">
         <span class="eye-badge" id="fsBadgeRight">R</span>
-        <img id="fsImgRight" alt="Right slot stereo view" draggable="false" />
+        <img id="fsImgRight" alt="Right slot stereo view" draggable="false" loading="lazy" decoding="async" />
         <span class="slot-filename" id="fsFilenameRight"></span>
         <span class="slot-exif-time" id="fsExifRight"></span>
         <div class="align-guide-line"></div>
       </div>
+    </div>
+
+    <div id="fsVrToastLeft" class="fs-vr-toast" aria-live="polite"></div>
+    <div id="fsVrToastRight" class="fs-vr-toast" aria-hidden="true"></div>
+
+    <div id="fsMobileGapRail" class="fs-side-rail fs-side-rail-right">
+      <span id="fsMobileRightLabel" class="fs-rail-label">Gap</span>
+      <input id="fsMobileGapSlider" class="fs-vertical-slider" type="range" min="40" max="75" step="0.5" value="60"
+        aria-label="Center to center distance in millimeters" />
+      <strong id="fsMobileGapVal" class="fs-rail-val">60mm</strong>
+    </div>
+
+    <div class="fs-voice-controls" role="region" aria-label="Voice navigation">
+      <button type="button" id="fsVoiceLeftBtn" class="fs-voice-btn" aria-label="Left">Left</button>
+      <button type="button" id="fsVoiceRightBtn" class="fs-voice-btn" aria-label="Right">Right</button>
     </div>
 
     <div class="fs-hud-bottom">
@@ -439,7 +471,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=7"></script>
+  <script src="static/app.js?v=13"></script>
 </body>
 
 </html>
