@@ -16,7 +16,7 @@
   </script>
   <title>Stereoscapes — Stereo Photo Gallery &amp; Alignment Studio</title>
   <link rel="icon" type="image/png" href="static/assets/favicon.png?v=5" />
-  <link rel="stylesheet" href="static/styles.css?v=12" />
+  <link rel="stylesheet" href="static/styles.css?v=13" />
 </head>
 
 <body>
@@ -210,6 +210,10 @@
             title="Run auto-alignment on every scene">
             Align All
           </button>
+          <button type="button" id="autoRotateSkyAllBtn" class="btn btn-secondary btn-sm"
+            title="Auto-rotate all scenes so the sky side is up">
+            Sky Up All
+          </button>
           <button type="button" id="resetAllBtn" class="btn btn-danger btn-sm"
             title="Reset X/Y alignment to (0, 0) on every scene">
             Reset All
@@ -307,6 +311,18 @@
                 <span class="toggle-track"><span class="toggle-thumb"></span></span>
               </label>
             </div>
+            <div class="setting-toggle-row">
+              <span class="label-with-info">
+                Auto-Rotate Sky Up on Upload
+                <span class="info-tip" tabindex="0"
+                  data-tooltip="Automatically checks newly uploaded stereo pairs and rotates them by 90°/180°/270° if sky/brightness cues strongly indicate the sky isn't at the top (swaps L/R on 180° flips). Best default: Off."
+                  aria-label="Help: Auto-Rotate Sky Up on Upload">i</span>
+              </span>
+              <label class="toggle-switch">
+                <input id="cfgAutoRotateSkyUp" name="auto_rotate_sky_up" type="checkbox" />
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              </label>
+            </div>
             <div class="action-row">
               <button type="submit" class="btn btn-primary">Save Settings</button>
               <button type="button" id="resetSettingsBtn" class="btn btn-ghost">Reset to Best Defaults</button>
@@ -334,6 +350,9 @@
                 <option value="UNPAIRED_DELETE">UNPAIRED_DELETE</option>
                 <option value="AUTO_ALIGN">AUTO_ALIGN</option>
                 <option value="AUTO_ALIGN_ALL">AUTO_ALIGN_ALL</option>
+                <option value="SCENE_ROTATE">SCENE_ROTATE</option>
+                <option value="AUTO_ROTATE_SKY">AUTO_ROTATE_SKY</option>
+                <option value="AUTO_ROTATE_SKY_ALL">AUTO_ROTATE_SKY_ALL</option>
                 <option value="RESET_ALL">RESET_ALL</option>
                 <option value="SCENE_REORDER">SCENE_REORDER</option>
                 <option value="SCENE_SORT_EXIF">SCENE_SORT_EXIF</option>
@@ -463,6 +482,10 @@
       <div class="fs-bottom-actions">
         <button type="button" id="fsResetAlignBtn" class="btn btn-ghost btn-sm">Reset (0,0,0°)</button>
         <button type="button" id="fsAutoAlignBtn" class="btn btn-accent btn-sm">Auto-Align</button>
+        <button type="button" id="fsRotate90Btn" class="btn btn-ghost btn-sm"
+          title="Rotate scene 90° clockwise">↻ 90°</button>
+        <button type="button" id="fsAutoRotateSkyBtn" class="btn btn-secondary btn-sm"
+          title="Auto-rotate scene so sky side is up">Sky Up</button>
         <button type="button" id="fsGuidesBtn" class="btn btn-ghost btn-sm"
           title="Toggle alignment guides (G)">Guides</button>
         <button type="button" id="fsToggleLrBtn" class="btn btn-secondary btn-sm"
@@ -471,7 +494,7 @@
     </div>
   </div>
 
-  <script src="static/app.js?v=14"></script>
+  <script src="static/app.js?v=17"></script>
 </body>
 
 </html>

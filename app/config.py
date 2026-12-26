@@ -26,6 +26,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "min_visual_similarity": 0.22,
     "reference_width_px": 1000,
     "animations_enabled": True,
+    "auto_rotate_sky_up": False,
 }
 
 

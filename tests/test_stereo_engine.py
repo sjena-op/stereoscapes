@@ -117,6 +117,14 @@ def test_exif_orientation_transposed(isolated_env, tmp_path: Path) -> None:
     assert info.work_height > info.work_width
     assert len(info.sha256) == 64
 
+    saved_name, sw, sh = stereo_engine.save_normalized_image(
+        p, isolated_env["media_dir"], p.name
+    )
+    assert (sw, sh) == (200, 320)
+    with Image.open(isolated_env["media_dir"] / saved_name) as saved:
+        assert saved.size == (200, 320)
+        assert int(saved.getexif().get(274, 1) or 1) == 1
+
 
 def test_sliding_window_prevents_far_apart_pairing(isolated_env, tmp_path: Path) -> None:
     db_path = isolated_env["db_path"]
@@ -482,4 +490,150 @@ def test_reverse_proxy_subpath_prefix(isolated_env) -> None:
         assert scene["left_url"].startswith("/vr/media/")
         assert scene["right_url"].startswith("/vr/media/")
         assert client.get(scene["left_url"], headers=headers).status_code == 200
+
+
+def _make_sky_ground_pair(rotate_cw_deg: int = 0) -> tuple[bytes, bytes]:
+    """Generate a synthetic outdoor stereo pair with blue smooth sky on top and textured ground below."""
+    w, h = 480, 320
+    rng = np.random.default_rng(777)
+    arr = np.zeros((h, w, 3), dtype=np.uint8)
+    # Smooth bright blue sky gradient on top half
+    for y in range(h // 2):
+        frac = y / float(h // 2)
+        arr[y, :, 0] = int(70 + 60 * frac)
+        arr[y, :, 1] = int(145 + 60 * frac)
+        arr[y, :, 2] = int(235 - 15 * frac)
+    # Textured warm brown/green ground on bottom half
+    ground = rng.integers(30, 150, size=(h - h // 2, w, 3), dtype=np.uint8)
+    ground[:, :, 0] = np.clip(ground[:, :, 0].astype(int) + 45, 0, 255).astype(np.uint8)
+    ground[:, :, 2] = np.clip(ground[:, :, 2].astype(int) - 35, 0, 255).astype(np.uint8)
+    arr[h // 2 :, :, :] = ground
+
+    left_img = Image.fromarray(arr, mode="RGB")
+    draw = ImageDraw.Draw(left_img)
+    draw.rectangle([120, h // 2 + 20, 180, h // 2 + 90], fill=(190, 90, 40), outline=(255, 255, 255))
+    right_img = Image.fromarray(np.roll(np.array(left_img), shift=-10, axis=1), mode="RGB")
+
+    if rotate_cw_deg == 90:
+        left_img = left_img.transpose(Image.Transpose.ROTATE_270)
+        right_img = right_img.transpose(Image.Transpose.ROTATE_270)
+    elif rotate_cw_deg == 180:
+        left_img = left_img.transpose(Image.Transpose.ROTATE_180)
+        right_img = right_img.transpose(Image.Transpose.ROTATE_180)
+    elif rotate_cw_deg == 270:
+        left_img = left_img.transpose(Image.Transpose.ROTATE_90)
+        right_img = right_img.transpose(Image.Transpose.ROTATE_90)
+
+    bl, br = io.BytesIO(), io.BytesIO()
+    left_img.save(bl, format="JPEG", quality=92)
+    right_img.save(br, format="JPEG", quality=92)
+    return bl.getvalue(), br.getvalue()
+
+
+def test_sky_up_auto_rotate_and_manual_rotate(isolated_env, tmp_path: Path) -> None:
+    db_path = isolated_env["db_path"]
+
+    # Check all 4 orientations for estimate_sky_up_rotation
+    expected_correction = {0: 0, 90: 270, 180: 180, 270: 90}
+    for initial_cw, fix_cw in expected_correction.items():
+        b_l, b_r = _make_sky_ground_pair(rotate_cw_deg=initial_cw)
+        p_l = tmp_path / f"sky_{initial_cw}_l.jpg"
+        p_r = tmp_path / f"sky_{initial_cw}_r.jpg"
+        p_l.write_bytes(b_l)
+        p_r.write_bytes(b_r)
+        res = stereo_engine.estimate_sky_up_rotation(p_l, p_r, db_path=db_path)
+        assert res["rotate_cw"] == fix_cw, f"initial={initial_cw}: got {res}"
+
+    # API tests: manual rotate 90°, auto-rotate-sky (180° flips & swaps L/R), batch, and setting
+    f_l, f_r = _make_sky_ground_pair(rotate_cw_deg=180)
+    with TestClient(main.app) as client:
+        r_seq = client.post(
+            "/api/upload/sequential",
+            data={"label": "Upside Down Sky", "caption": ""},
+            files=[
+                ("left_file", ("sky_up_l.jpg", f_l, "image/jpeg")),
+                ("right_file", ("sky_up_r.jpg", f_r, "image/jpeg")),
+            ],
+        )
+        assert r_seq.status_code == 200
+        scene = r_seq.json()["scene"]
+        orig_sha_l = scene["left_sha256"]
+        orig_left_fn = scene["left_filename"]
+        orig_right_fn = scene["right_filename"]
+        assert (scene["width"], scene["height"]) == (480, 320)
+
+        # Manual 90° CW rotate swaps width/height, bumps media_version & ?v=1, preserves SHA-256
+        r_rot = client.post(f"/api/scenes/{scene['id']}/rotate", json={"degrees": 90})
+        assert r_rot.status_code == 200
+        rot_scene = r_rot.json()["scene"]
+        assert (rot_scene["width"], rot_scene["height"]) == (320, 480)
+        assert rot_scene["media_version"] == 1
+        assert "?v=1" in rot_scene["left_url"]
+        assert rot_scene["left_sha256"] == orig_sha_l
+
+        # Rotate back 90° so it's 180° upside down (now 270° rotated relative to upright -> fix is 90° CW)
+        r_rot2 = client.post(f"/api/scenes/{scene['id']}/rotate", json={"degrees": 90})
+        assert r_rot2.status_code == 200
+        assert (r_rot2.json()["scene"]["width"], r_rot2.json()["scene"]["height"]) == (480, 320)
+
+        # Reset to 180° upside down via new upload & test auto-rotate-sky swaps L/R
+        f_l2, f_r2 = _make_sky_ground_pair(rotate_cw_deg=180)
+        # Slightly nudge one pixel via re-encoding with a different comment/quality so SHA differs
+        r_seq2 = client.post(
+            "/api/upload/sequential",
+            data={"label": "Auto Flip 180", "caption": ""},
+            files=[
+                ("left_file", ("flip_l.jpg", _make_sky_ground_pair(rotate_cw_deg=180)[0] + b"\x00", "image/jpeg")),
+                ("right_file", ("flip_r.jpg", _make_sky_ground_pair(rotate_cw_deg=180)[1] + b"\x00", "image/jpeg")),
+            ],
+        )
+        assert r_seq2.status_code == 200
+        scene2 = r_seq2.json()["scene"]
+        s2_left_fn = scene2["left_filename"]
+        s2_right_fn = scene2["right_filename"]
+
+        r_sky = client.post(f"/api/scenes/{scene2['id']}/auto-rotate-sky")
+        assert r_sky.status_code == 200
+        sky_body = r_sky.json()
+        assert sky_body["rotated_cw"] == 180
+        assert sky_body["swapped_lr"] is True
+        assert sky_body["scene"]["left_filename"] == s2_right_fn
+        assert sky_body["scene"]["right_filename"] == s2_left_fn
+
+        # Batch auto-rotate-sky-all fixes remaining upside-down scene
+        r_sky_all = client.post("/api/scenes/auto-rotate-sky-all")
+        assert r_sky_all.status_code == 200
+        assert r_sky_all.json()["rotated_count"] == 0  # both scenes are now upright!
+
+        # Setting toggle and reset
+        r_cfg = client.patch("/api/settings", json={"auto_rotate_sky_up": True})
+        assert r_cfg.status_code == 200
+        assert r_cfg.json()["settings"]["auto_rotate_sky_up"] is True
+        r_cfg_reset = client.post("/api/settings/reset")
+        assert r_cfg_reset.json()["settings"] == config.DEFAULT_SETTINGS
+        assert r_cfg_reset.json()["settings"]["auto_rotate_sky_up"] is False
+
+        # Auto-align does NOT perform sky-up rotation on a sideways scene
+        side_l, side_r = _make_sky_ground_pair(rotate_cw_deg=270)
+        r_side = client.post(
+            "/api/upload/sequential",
+            data={"label": "Sideways Auto-Align", "caption": ""},
+            files=[
+                ("left_file", ("side_l.jpg", side_l, "image/jpeg")),
+                ("right_file", ("side_r.jpg", side_r, "image/jpeg")),
+            ],
+        )
+        assert r_side.status_code == 200
+        side_scene = r_side.json()["scene"]
+        assert (side_scene["width"], side_scene["height"]) == (320, 480)
+
+        r_align_side = client.post(f"/api/scenes/{side_scene['id']}/auto-align")
+        assert r_align_side.status_code == 200
+        align_body = r_align_side.json()
+        assert "rotated_cw" not in align_body
+        assert (align_body["scene"]["width"], align_body["scene"]["height"]) == (320, 480)
+        assert align_body["scene"]["media_version"] == 0
+        assert isinstance(align_body["scene"]["offset_x"], int)
+        assert isinstance(align_body["scene"]["offset_y"], int)
+
 

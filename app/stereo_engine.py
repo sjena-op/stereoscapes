@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import re
 import shutil
 import uuid
@@ -775,16 +776,12 @@ def save_normalized_image(
 
     copy_verbatim = False
     with Image.open(src_path) as img:
-        exif_bytes: bytes | None = None
         orig_orient = 1
         try:
             exif = img.getexif()
             if exif:
-                orig_orient = int(exif.get(274, 1))
-                exif[274] = 1
-                exif_bytes = exif.tobytes()
+                orig_orient = int(exif.get(274, 1) or 1)
         except Exception:
-            exif_bytes = None
             orig_orient = 1
 
         w0, h0 = img.size
@@ -793,7 +790,16 @@ def save_normalized_image(
             copy_verbatim = True
             width, height = w0, h0
         else:
+            # IMPORTANT: transpose BEFORE mutating EXIF tag 274; Pillow caches getexif() on img.
             normalized = ImageOps.exif_transpose(img)
+            exif_bytes: bytes | None = None
+            try:
+                out_exif = normalized.getexif()
+                if out_exif:
+                    out_exif[274] = 1
+                    exif_bytes = out_exif.tobytes()
+            except Exception:
+                exif_bytes = None
             nw, nh = normalized.size
             if cap_dim > 0 and max(nw, nh) > cap_dim:
                 scale = cap_dim / float(max(nw, nh))
@@ -849,3 +855,209 @@ def save_normalized_image(
         shutil.copy2(src_path, dest_path)
 
     return candidate_name, width, height
+
+
+def rotate_image_file_cw(
+    src_path: Path,
+    degrees_cw: int,
+    dest_path: Path | None = None,
+) -> tuple[int, int]:
+    """Rotate an image clockwise by 90/180/270 degrees, writing atomically."""
+    deg = int(degrees_cw) % 360
+    target_path = dest_path if dest_path is not None else src_path
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    ext = target_path.suffix.lower()
+
+    with Image.open(src_path) as img:
+        # IMPORTANT: transpose BEFORE mutating EXIF tag 274; Pillow caches getexif() on img.
+        normalized = ImageOps.exif_transpose(img)
+        exif_bytes: bytes | None = None
+        try:
+            out_exif = normalized.getexif()
+            if out_exif:
+                out_exif[274] = 1
+                exif_bytes = out_exif.tobytes()
+        except Exception:
+            exif_bytes = None
+
+        if deg == 0:
+            if target_path != src_path:
+                shutil.copy2(src_path, target_path)
+            return normalized.size
+        if deg == 90:
+            rotated = normalized.transpose(Image.Transpose.ROTATE_270)
+        elif deg == 180:
+            rotated = normalized.transpose(Image.Transpose.ROTATE_180)
+        elif deg == 270:
+            rotated = normalized.transpose(Image.Transpose.ROTATE_90)
+        else:
+            raise ValueError(f"Unsupported rotation degrees: {degrees_cw}")
+
+        tmp_path = target_path.with_name(f".{target_path.stem}.rot_{uuid.uuid4().hex[:8]}{target_path.suffix}")
+        try:
+            if ext in {".jpg", ".jpeg"}:
+                out_img = rotated.convert("RGB")
+                save_kwargs: dict[str, Any] = {
+                    "format": "JPEG",
+                    "quality": 95,
+                    "subsampling": 0,
+                    "optimize": True,
+                    "progressive": True,
+                }
+                if exif_bytes:
+                    try:
+                        out_img.save(tmp_path, exif=exif_bytes, **save_kwargs)
+                    except Exception:
+                        out_img.save(tmp_path, **save_kwargs)
+                else:
+                    out_img.save(tmp_path, **save_kwargs)
+            elif ext == ".webp":
+                out_img = rotated.convert("RGB")
+                if exif_bytes:
+                    try:
+                        out_img.save(tmp_path, format="WEBP", quality=95, exif=exif_bytes)
+                    except Exception:
+                        out_img.save(tmp_path, format="WEBP", quality=95)
+                else:
+                    out_img.save(tmp_path, format="WEBP", quality=95)
+            else:
+                out_img = rotated.convert("RGBA" if rotated.mode in ("RGBA", "LA") else "RGB")
+                out_img.save(tmp_path, format="PNG")
+            width, height = out_img.size
+            os.replace(tmp_path, target_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    return width, height
+
+
+def _score_sky_up_orientation(rgb_arr: np.ndarray) -> float:
+    """Return upright sky-up score for an RGB image array (higher = sky more likely on top)."""
+    h, w = rgb_arr.shape[:2]
+    if h < 16 or w < 16:
+        return 0.0
+    strip = max(8, int(round(h * 0.32)))
+
+    hsv = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2HSV)
+    hue = hsv[:, :, 0]
+    sat = hsv[:, :, 1]
+    val = hsv[:, :, 2]
+
+    gray = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad = np.hypot(gx, gy)
+
+    blue_sky = (hue >= 85) & (hue <= 135) & (sat >= 28) & (val >= 90)
+    overcast_sky = (val >= 175) & (sat <= 50) & (grad <= 18.0)
+    sky_mask = (blue_sky | overcast_sky).astype(np.float32)
+
+    sky_top = float(np.mean(sky_mask[:strip, :]))
+    sky_bot = float(np.mean(sky_mask[h - strip :, :]))
+    sky_diff = sky_top - sky_bot
+
+    lum_top = float(np.mean(val[:strip, :]))
+    lum_bot = float(np.mean(val[h - strip :, :]))
+    lum_diff = (lum_top - lum_bot) / 255.0
+
+    r_top = float(np.mean(rgb_arr[:strip, :, 0]))
+    b_top = float(np.mean(rgb_arr[:strip, :, 2]))
+    r_bot = float(np.mean(rgb_arr[h - strip :, :, 0]))
+    b_bot = float(np.mean(rgb_arr[h - strip :, :, 2]))
+    cool_diff = max(-1.0, min(1.0, ((b_top - r_top) - (b_bot - r_bot)) / 255.0))
+
+    grad_top = float(np.mean(grad[:strip, :]))
+    grad_bot = float(np.mean(grad[h - strip :, :]))
+    tex_diff = max(-1.0, min(1.0, (grad_bot - grad_top) / 45.0))
+
+    return 0.45 * sky_diff + 0.22 * lum_diff + 0.13 * cool_diff + 0.20 * tex_diff
+
+
+def _load_thumb_rgb(path: Path, max_dim: int = 320) -> np.ndarray:
+    with Image.open(path) as img:
+        normalized = ImageOps.exif_transpose(img).convert("RGB")
+        normalized.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+        return np.array(normalized, dtype=np.uint8)
+
+
+def estimate_sky_up_rotation(
+    left_path: Path,
+    right_path: Path,
+    *,
+    run_id: str | None = None,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Estimate clockwise rotation (0/90/180/270) to orient sky at the top."""
+    thumb_l = _load_thumb_rgb(left_path, max_dim=320)
+    thumb_r = _load_thumb_rgb(right_path, max_dim=320)
+
+    rot_codes = {
+        0: None,
+        90: cv2.ROTATE_90_CLOCKWISE,
+        180: cv2.ROTATE_180,
+        270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+    }
+    scores: dict[int, float] = {}
+    for deg, code in rot_codes.items():
+        arr_l = thumb_l if code is None else cv2.rotate(thumb_l, code)
+        arr_r = thumb_r if code is None else cv2.rotate(thumb_r, code)
+        scores[deg] = 0.5 * (
+            _score_sky_up_orientation(arr_l) + _score_sky_up_orientation(arr_r)
+        )
+
+    baseline_axis = "unknown"
+    try:
+        info_l = load_image_info(left_path, left_path.name, run_id=run_id, db_path=db_path)
+        info_r = load_image_info(right_path, right_path.name, run_id=run_id, db_path=db_path)
+        pts_l, pts_r, _, inliers = _match_keypoints(info_l, info_r)
+        if inliers >= 12 and len(pts_l) >= 12:
+            med_dx = float(np.median(np.abs(pts_r[:, 0] - pts_l[:, 0])))
+            med_dy = float(np.median(np.abs(pts_r[:, 1] - pts_l[:, 1])))
+            if med_dx >= 2.2 * max(1.0, med_dy):
+                baseline_axis = "horizontal"
+                scores[0] += 0.12
+                scores[180] += 0.12
+            elif med_dy >= 2.2 * max(1.0, med_dx):
+                baseline_axis = "vertical"
+                scores[90] += 0.12
+                scores[270] += 0.12
+    except Exception:
+        baseline_axis = "unknown"
+
+    ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+    best_rot, best_score = ranked[0]
+    second_score = ranked[1][1]
+    margin_over_zero = best_score - scores[0]
+    confidence = round(max(0.0, min(1.0, best_score - second_score)), 3)
+
+    chosen_rot = 0
+    if best_rot != 0 and best_score >= 0.08 and margin_over_zero >= 0.10:
+        chosen_rot = best_rot
+
+    rounded_scores = {str(k): round(v, 4) for k, v in scores.items()}
+    log_step(
+        "AUTO_ROTATE_SKY",
+        (
+            f"Sky-up check for '{left_path.name}' / '{right_path.name}': "
+            f"rotate_cw={chosen_rot}° (best={best_rot}°, score={best_score:.3f}, "
+            f"baseline={baseline_axis}, conf={confidence:.3f})"
+        ),
+        run_id=run_id,
+        details={
+            "left": left_path.name,
+            "right": right_path.name,
+            "chosen_rot_cw": chosen_rot,
+            "best_rot_cw": best_rot,
+            "confidence": confidence,
+            "baseline_axis": baseline_axis,
+            "scores": rounded_scores,
+        },
+        db_path=db_path,
+    )
+    return {
+        "rotate_cw": chosen_rot,
+        "confidence": confidence,
+        "scores": rounded_scores,
+        "baseline_axis": baseline_axis,
+    }

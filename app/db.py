@@ -57,6 +57,7 @@ def init_db(db_path: Path | None = None) -> None:
                 offset_x INTEGER NOT NULL DEFAULT 0,
                 offset_y INTEGER NOT NULL DEFAULT 0,
                 rotation_deg REAL NOT NULL DEFAULT 0.0,
+                media_version INTEGER NOT NULL DEFAULT 0,
                 width INTEGER NOT NULL DEFAULT 0,
                 height INTEGER NOT NULL DEFAULT 0,
                 similarity_score REAL,
@@ -158,6 +159,7 @@ def _migrate_and_backfill_scenes(conn: sqlite3.Connection) -> None:
     }
     migrations = [
         ("rotation_deg", "REAL NOT NULL DEFAULT 0.0"),
+        ("media_version", "INTEGER NOT NULL DEFAULT 0"),
         ("left_taken_at", "TEXT"),
         ("right_taken_at", "TEXT"),
         ("left_sha256", "TEXT"),
@@ -388,6 +390,11 @@ def update_scene(
     offset_x: int | None = None,
     offset_y: int | None = None,
     rotation_deg: float | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    media_version: int | None = None,
+    left_filename: str | None = None,
+    right_filename: str | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Update editable fields on an existing scene."""
@@ -408,6 +415,21 @@ def update_scene(
     if rotation_deg is not None:
         fields.append("rotation_deg = ?")
         values.append(round(float(rotation_deg), 2))
+    if width is not None:
+        fields.append("width = ?")
+        values.append(int(width))
+    if height is not None:
+        fields.append("height = ?")
+        values.append(int(height))
+    if media_version is not None:
+        fields.append("media_version = ?")
+        values.append(int(media_version))
+    if left_filename is not None:
+        fields.append("left_filename = ?")
+        values.append(left_filename)
+    if right_filename is not None:
+        fields.append("right_filename = ?")
+        values.append(right_filename)
 
     if not fields:
         return get_scene(scene_id, db_path)

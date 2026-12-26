@@ -127,6 +127,11 @@ class SettingsUpdatePayload(BaseModel):
     min_visual_similarity: float | None = Field(default=None, ge=0.0, le=1.0)
     reference_width_px: int | None = Field(default=None, ge=200, le=4000)
     animations_enabled: bool | None = None
+    auto_rotate_sky_up: bool | None = None
+
+
+class RotateScenePayload(BaseModel):
+    degrees: int = 90
 
 
 class ReorderPayload(BaseModel):
@@ -150,11 +155,64 @@ def _is_allowed_image(filename: str) -> bool:
 
 def _serialize_scene(scene: dict[str, Any]) -> dict[str, Any]:
     prefix = _current_root_path.get()
+    rev = int(scene.get("media_version") or 0)
+    qs = f"?v={rev}" if rev > 0 else ""
     return {
         **scene,
-        "left_url": f"{prefix}/media/{scene['left_filename']}",
-        "right_url": f"{prefix}/media/{scene['right_filename']}",
+        "left_url": f"{prefix}/media/{scene['left_filename']}{qs}",
+        "right_url": f"{prefix}/media/{scene['right_filename']}{qs}",
     }
+
+
+def _rotate_media_slot(filename: str, degrees_cw: int) -> tuple[str, int, int]:
+    """Rotate a stored media file clockwise; copy to a new file if shared across scenes."""
+    src_path = config.MEDIA_DIR / filename
+    if db.count_media_references(filename) > 1:
+        stem = Path(filename).stem
+        ext = Path(filename).suffix
+        new_name = f"{stem}_r{uuid.uuid4().hex[:6]}{ext}"
+        dest_path = config.MEDIA_DIR / new_name
+        w, h = stereo_engine.rotate_image_file_cw(src_path, degrees_cw, dest_path)
+        return new_name, w, h
+    w, h = stereo_engine.rotate_image_file_cw(src_path, degrees_cw)
+    return filename, w, h
+
+
+def _apply_scene_rotation(
+    scene: dict[str, Any],
+    degrees_cw: int,
+    *,
+    swap_lr_on_180: bool = False,
+) -> dict[str, Any]:
+    deg = int(degrees_cw) % 360
+    if deg not in {90, 180, 270}:
+        raise ValueError(f"Rotation must be 90, 180, or 270 degrees (got {degrees_cw}).")
+
+    left_file = scene["left_filename"]
+    right_file = scene["right_filename"]
+    new_left, w_l, h_l = _rotate_media_slot(left_file, deg)
+    new_right, _, _ = (
+        (new_left, w_l, h_l)
+        if right_file == left_file
+        else _rotate_media_slot(right_file, deg)
+    )
+    next_version = int(scene.get("media_version") or 0) + 1
+    updated = db.update_scene(
+        scene["id"],
+        left_filename=new_left,
+        right_filename=new_right,
+        width=w_l,
+        height=h_l,
+        media_version=next_version,
+        offset_x=0,
+        offset_y=0,
+        rotation_deg=0.0,
+    )
+    if swap_lr_on_180 and deg == 180 and updated is not None:
+        swapped = db.swap_scene_lr(scene["id"])
+        if swapped is not None:
+            updated = swapped
+    return updated if updated is not None else scene
 
 
 def _serialize_unpaired(item: dict[str, Any]) -> dict[str, Any]:
@@ -227,14 +285,40 @@ def _process_bulk_directory(
         right_stored, _, _ = stereo_engine.save_normalized_image(
             right_info.path, config.MEDIA_DIR, right_info.original_name
         )
+        left_orig_name = left_info.original_name
+        right_orig_name = right_info.original_name
+        left_ts = left_info.exif_timestamp.isoformat() if left_info.exif_timestamp else None
+        right_ts = right_info.exif_timestamp.isoformat() if right_info.exif_timestamp else None
+        left_sha = left_info.sha256
+        right_sha = right_info.sha256
+        media_version = 0
+
+        if settings.get("auto_rotate_sky_up"):
+            sky = stereo_engine.estimate_sky_up_rotation(
+                config.MEDIA_DIR / left_stored,
+                config.MEDIA_DIR / right_stored,
+                run_id=run_id,
+            )
+            rot_cw = int(sky["rotate_cw"])
+            if rot_cw in {90, 180, 270}:
+                w_l, h_l = stereo_engine.rotate_image_file_cw(
+                    config.MEDIA_DIR / left_stored, rot_cw
+                )
+                stereo_engine.rotate_image_file_cw(config.MEDIA_DIR / right_stored, rot_cw)
+                media_version = 1
+                if rot_cw == 180:
+                    left_stored, right_stored = right_stored, left_stored
+                    left_orig_name, right_orig_name = right_orig_name, left_orig_name
+                    left_ts, right_ts = right_ts, left_ts
+                    left_sha, right_sha = right_sha, left_sha
 
         scene = db.create_scene(
             label=group["label"],
             caption="",
             left_filename=left_stored,
             right_filename=right_stored,
-            left_original_name=left_info.original_name,
-            right_original_name=right_info.original_name,
+            left_original_name=left_orig_name,
+            right_original_name=right_orig_name,
             offset_x=0,
             offset_y=0,
             rotation_deg=0.0,
@@ -244,15 +328,13 @@ def _process_bulk_directory(
             time_diff_seconds=group["time_diff_seconds"],
             lr_confidence=group["lr_confidence"],
             lr_method=group["lr_method"],
-            left_taken_at=(
-                left_info.exif_timestamp.isoformat() if left_info.exif_timestamp else None
-            ),
-            right_taken_at=(
-                right_info.exif_timestamp.isoformat() if right_info.exif_timestamp else None
-            ),
-            left_sha256=left_info.sha256,
-            right_sha256=right_info.sha256,
+            left_taken_at=left_ts,
+            right_taken_at=right_ts,
+            left_sha256=left_sha,
+            right_sha256=right_sha,
         )
+        if media_version > 0:
+            scene = db.update_scene(scene["id"], media_version=media_version) or scene
         created_scenes.append(_serialize_scene(scene))
         run_logs.append(
             log_step(
@@ -542,6 +624,28 @@ def upload_sequential(
         right_stored, _, _ = stereo_engine.save_normalized_image(
             right_temp, config.MEDIA_DIR, right_orig
         )
+        left_ts = info_l.exif_timestamp.isoformat() if info_l.exif_timestamp else None
+        right_ts = info_r.exif_timestamp.isoformat() if info_r.exif_timestamp else None
+        media_version = 0
+
+        if settings.get("auto_rotate_sky_up"):
+            sky = stereo_engine.estimate_sky_up_rotation(
+                config.MEDIA_DIR / left_stored,
+                config.MEDIA_DIR / right_stored,
+                run_id=run_id,
+            )
+            rot_cw = int(sky["rotate_cw"])
+            if rot_cw in {90, 180, 270}:
+                w_l, h_l = stereo_engine.rotate_image_file_cw(
+                    config.MEDIA_DIR / left_stored, rot_cw
+                )
+                stereo_engine.rotate_image_file_cw(config.MEDIA_DIR / right_stored, rot_cw)
+                media_version = 1
+                if rot_cw == 180:
+                    left_stored, right_stored = right_stored, left_stored
+                    left_orig, right_orig = right_orig, left_orig
+                    left_ts, right_ts = right_ts, left_ts
+                    left_hash, right_hash = right_hash, left_hash
 
         existing_count = len(db.list_scenes())
         final_label = label.strip() or f"Scene {existing_count + 1:03d}"
@@ -562,11 +666,13 @@ def upload_sequential(
             time_diff_seconds=sim["dt_seconds"],
             lr_confidence=1.0,
             lr_method="manual_sequential",
-            left_taken_at=info_l.exif_timestamp.isoformat() if info_l.exif_timestamp else None,
-            right_taken_at=info_r.exif_timestamp.isoformat() if info_r.exif_timestamp else None,
+            left_taken_at=left_ts,
+            right_taken_at=right_ts,
             left_sha256=left_hash,
             right_sha256=right_hash,
         )
+        if media_version > 0:
+            scene = db.update_scene(scene["id"], media_version=media_version) or scene
 
         log_step(
             "DB_SAVE",
@@ -819,6 +925,42 @@ def auto_align_all_scenes() -> dict[str, Any]:
     }
 
 
+@app.post("/api/scenes/auto-rotate-sky-all")
+def auto_rotate_sky_all_scenes() -> dict[str, Any]:
+    scenes = db.list_scenes()
+    run_id = uuid.uuid4().hex[:10]
+    rotated_count = 0
+
+    for scene in scenes:
+        left_path = config.MEDIA_DIR / scene["left_filename"]
+        right_path = config.MEDIA_DIR / scene["right_filename"]
+        if not (left_path.exists() and right_path.exists()):
+            log_step(
+                "AUTO_ROTATE_SKY_ALL",
+                f"Skipped scene #{scene['id']} (media missing on disk)",
+                run_id=run_id,
+                level="WARNING",
+            )
+            continue
+        sky = stereo_engine.estimate_sky_up_rotation(left_path, right_path, run_id=run_id)
+        rot_cw = int(sky["rotate_cw"])
+        if rot_cw in {90, 180, 270}:
+            _apply_scene_rotation(scene, rot_cw, swap_lr_on_180=True)
+            rotated_count += 1
+
+    log_step(
+        "AUTO_ROTATE_SKY_ALL",
+        f"Completed batch sky-up auto-rotation: {rotated_count}/{len(scenes)} scene(s) rotated",
+        run_id=run_id,
+        details={"rotated_count": rotated_count, "scene_count": len(scenes)},
+    )
+    return {
+        "run_id": run_id,
+        "rotated_count": rotated_count,
+        "scenes": [_serialize_scene(s) for s in db.list_scenes()],
+    }
+
+
 @app.post("/api/scenes/reset-all")
 async def reset_all_scenes() -> dict[str, Any]:
     scenes = db.reset_all_offsets()
@@ -942,6 +1084,72 @@ def auto_align_scene(scene_id: int) -> dict[str, Any]:
         rotation_deg=rotation_deg,
     )
     return {"scene": _serialize_scene(updated), "run_id": run_id}
+
+
+@app.post("/api/scenes/{scene_id}/rotate")
+def rotate_scene_endpoint(
+    scene_id: int,
+    payload: RotateScenePayload | None = None,
+) -> dict[str, Any]:
+    scene = db.get_scene(scene_id)
+    if scene is None:
+        raise HTTPException(status_code=404, detail="Scene not found.")
+
+    raw_deg = payload.degrees if payload is not None else 90
+    deg = int(raw_deg) % 360
+    if deg not in {90, 180, 270}:
+        raise HTTPException(status_code=400, detail="degrees must be 90, 180, or 270 (mod 360).")
+
+    left_path = config.MEDIA_DIR / scene["left_filename"]
+    right_path = config.MEDIA_DIR / scene["right_filename"]
+    if not (left_path.exists() and right_path.exists()):
+        raise HTTPException(status_code=404, detail="Scene media files missing on disk.")
+
+    updated = _apply_scene_rotation(scene, deg, swap_lr_on_180=False)
+    log_step(
+        "SCENE_ROTATE",
+        f"Rotated scene #{scene_id} '{updated['label']}' by {deg}° CW ({updated['width']}x{updated['height']})",
+        details={
+            "scene_id": scene_id,
+            "degrees_cw": deg,
+            "width": updated["width"],
+            "height": updated["height"],
+            "media_version": updated.get("media_version", 0),
+        },
+    )
+    return {"scene": _serialize_scene(updated), "rotated_cw": deg}
+
+
+@app.post("/api/scenes/{scene_id}/auto-rotate-sky")
+def auto_rotate_sky_scene_endpoint(scene_id: int) -> dict[str, Any]:
+    scene = db.get_scene(scene_id)
+    if scene is None:
+        raise HTTPException(status_code=404, detail="Scene not found.")
+
+    left_path = config.MEDIA_DIR / scene["left_filename"]
+    right_path = config.MEDIA_DIR / scene["right_filename"]
+    if not (left_path.exists() and right_path.exists()):
+        raise HTTPException(status_code=404, detail="Scene media files missing on disk.")
+
+    run_id = uuid.uuid4().hex[:10]
+    sky = stereo_engine.estimate_sky_up_rotation(left_path, right_path, run_id=run_id)
+    rot_cw = int(sky["rotate_cw"])
+    swapped_lr = False
+    if rot_cw in {90, 180, 270}:
+        updated = _apply_scene_rotation(scene, rot_cw, swap_lr_on_180=True)
+        swapped_lr = rot_cw == 180
+    else:
+        updated = scene
+
+    return {
+        "scene": _serialize_scene(updated),
+        "rotated_cw": rot_cw,
+        "confidence": sky["confidence"],
+        "scores": sky["scores"],
+        "baseline_axis": sky["baseline_axis"],
+        "swapped_lr": swapped_lr,
+        "run_id": run_id,
+    }
 
 
 @app.delete("/api/scenes/{scene_id}")

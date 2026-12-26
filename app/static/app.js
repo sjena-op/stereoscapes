@@ -922,10 +922,14 @@
     if (!card) return false;
 
     const assign = getSlotAssignment(scene);
+    const isPortrait = scene.height > scene.width;
+    const slotAspect = scene.width > 0 && scene.height > 0 ? `${scene.width} / ${scene.height}` : "";
     const slots = card.querySelectorAll(".stereo-slot");
     if (slots.length === 2) {
       [assign.leftSlot, assign.rightSlot].forEach((slotData, i) => {
         const slotEl = slots[i];
+        slotEl.classList.toggle("is-portrait", isPortrait);
+        if (slotAspect) slotEl.style.aspectRatio = slotAspect;
         const badgeEl = slotEl.querySelector(".eye-badge");
         const imgEl = slotEl.querySelector("img");
         const fileEl = slotEl.querySelector(".slot-filename");
@@ -1112,6 +1116,8 @@
             <button type="button" class="btn btn-secondary btn-sm" data-action="toggle-lr">Toggle L-R</button>
             <button type="button" class="btn btn-primary btn-sm" data-action="fullscreen">Fullscreen</button>
             <button type="button" class="btn btn-ghost btn-sm" data-action="auto-align">Auto-Align</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="rotate-90" title="Rotate 90° clockwise">↻ 90°</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="auto-rotate-sky" title="Auto-rotate so sky side is up">Sky Up</button>
             <button type="button" class="btn btn-ghost btn-sm" data-action="reset-align">Reset (0,0)</button>
             <button type="button" class="btn btn-danger btn-sm" data-action="delete">Delete</button>
           </div>
@@ -1292,6 +1298,14 @@
         }
       });
 
+      card.querySelector('[data-action="rotate-90"]').addEventListener("click", () => {
+        rotateScene(scene.id, 90, saveBadge);
+      });
+
+      card.querySelector('[data-action="auto-rotate-sky"]').addEventListener("click", () => {
+        autoRotateSceneSky(scene.id, saveBadge);
+      });
+
       card.querySelector('[data-action="reset-align"]').addEventListener("click", () => {
         scene.offset_x = 0;
         scene.offset_y = 0;
@@ -1329,6 +1343,50 @@
     listEl.style.minHeight = "";
     if (scrollY > 0 || scrollX > 0) {
       window.scrollTo(scrollX, scrollY);
+    }
+  }
+
+  async function rotateScene(sceneId, degrees = 90, badgeEl = null) {
+    if (badgeEl) badgeEl.textContent = "Rotating...";
+    try {
+      const res = await apiFetch(`/api/scenes/${sceneId}/rotate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ degrees }),
+      });
+      const idx = state.scenes.findIndex((s) => s.id === sceneId);
+      const updatedScene = idx !== -1 ? Object.assign(state.scenes[idx], res.scene) : res.scene;
+      if (!updateSceneCardInPlace(updatedScene, `Rotated ${res.rotated_cw}°`)) {
+        renderGallery();
+      }
+      if (state.fsSceneId === sceneId) {
+        renderFullscreenScene();
+      }
+    } catch (err) {
+      if (badgeEl) badgeEl.textContent = `Error: ${err.message}`;
+      else alert(`Failed to rotate scene: ${err.message}`);
+    }
+  }
+
+  async function autoRotateSceneSky(sceneId, badgeEl = null) {
+    if (badgeEl) badgeEl.textContent = "Checking sky...";
+    try {
+      const res = await apiFetch(`/api/scenes/${sceneId}/auto-rotate-sky`, { method: "POST" });
+      const idx = state.scenes.findIndex((s) => s.id === sceneId);
+      const updatedScene = idx !== -1 ? Object.assign(state.scenes[idx], res.scene) : res.scene;
+      const statusText =
+        res.rotated_cw > 0
+          ? `Sky up (${res.rotated_cw}°${res.swapped_lr ? ", L/R" : ""})`
+          : "Sky already up";
+      if (!updateSceneCardInPlace(updatedScene, statusText)) {
+        renderGallery();
+      }
+      if (state.fsSceneId === sceneId) {
+        renderFullscreenScene();
+      }
+    } catch (err) {
+      if (badgeEl) badgeEl.textContent = `Error: ${err.message}`;
+      else alert(`Sky auto-rotate failed: ${err.message}`);
     }
   }
 
@@ -1517,6 +1575,9 @@
     $("cfgMinVisual").value = s.min_visual_similarity;
     $("cfgRefWidth").value = s.reference_width_px;
     $("cfgAnimationsEnabled").checked = state.animationsEnabled;
+    if ($("cfgAutoRotateSkyUp")) {
+      $("cfgAutoRotateSkyUp").checked = Boolean(s.auto_rotate_sky_up);
+    }
     applyAnimationsSetting();
     updateViewingModeUI();
   }
@@ -1541,6 +1602,9 @@
         min_visual_similarity: Number($("cfgMinVisual").value),
         reference_width_px: Number($("cfgRefWidth").value),
         animations_enabled: Boolean($("cfgAnimationsEnabled").checked),
+        auto_rotate_sky_up: $("cfgAutoRotateSkyUp")
+          ? Boolean($("cfgAutoRotateSkyUp").checked)
+          : false,
       };
       const data = await apiFetch("/api/settings", {
         method: "PATCH",
@@ -1769,6 +1833,31 @@
         btn.textContent = prevText;
       }
     });
+    $("autoRotateSkyAllBtn").addEventListener("click", async () => {
+      if (!state.scenes.length) return;
+      if (!confirm(`Auto-rotate all ${state.scenes.length} scene(s) so the sky side is up?`)) {
+        return;
+      }
+      const btn = $("autoRotateSkyAllBtn");
+      const prevText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Rotating...";
+      try {
+        const res = await apiFetch("/api/scenes/auto-rotate-sky-all", { method: "POST" });
+        state.scenes = res.scenes || [];
+        renderGallery();
+        alert(
+          res.rotated_count > 0
+            ? `Rotated ${res.rotated_count} scene(s) to orient the sky upward.`
+            : "All scenes appear upright already (no rotation applied)."
+        );
+      } catch (err) {
+        alert(`Sky Up All failed: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevText;
+      }
+    });
     $("resetAllBtn").addEventListener("click", async () => {
       if (!state.scenes.length) return;
       if (
@@ -1871,6 +1960,16 @@
         renderGallery();
       }
     });
+    if ($("fsRotate90Btn")) {
+      $("fsRotate90Btn").addEventListener("click", () => {
+        if (state.fsSceneId !== null) rotateScene(state.fsSceneId, 90);
+      });
+    }
+    if ($("fsAutoRotateSkyBtn")) {
+      $("fsAutoRotateSkyBtn").addEventListener("click", () => {
+        if (state.fsSceneId !== null) autoRotateSceneSky(state.fsSceneId);
+      });
+    }
     $("fsSliderX").addEventListener("input", (e) => updateFullscreenAxis("x", e.target.value));
     $("fsSliderY").addEventListener("input", (e) => updateFullscreenAxis("y", e.target.value));
     $("fsSliderRot").addEventListener("input", (e) => updateFullscreenAxis("rot", e.target.value));
