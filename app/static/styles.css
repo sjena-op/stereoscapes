@@ -1496,7 +1496,7 @@ body.show-guides .align-guide-line {
   .fs-vr-toast {
     display: block;
     position: fixed;
-    transform: translateX(-50%);
+    transform: translate(-50%, -50%);
     z-index: 230;
     pointer-events: none;
     padding: 3px 9px;

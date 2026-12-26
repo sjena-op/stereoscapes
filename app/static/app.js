@@ -233,11 +233,10 @@
     const rectR = slotR.getBoundingClientRect();
     if (rectL.width <= 0 || rectR.width <= 0) return;
 
-    const topPx = `${Math.max(6, rectL.top - 26).toFixed(1)}px`;
     toastL.style.left = `${(rectL.left + rectL.width / 2).toFixed(1)}px`;
-    toastL.style.top = topPx;
+    toastL.style.top = `${(rectL.top + rectL.height / 2).toFixed(1)}px`;
     toastR.style.left = `${(rectR.left + rectR.width / 2).toFixed(1)}px`;
-    toastR.style.top = topPx;
+    toastR.style.top = `${(rectR.top + rectR.height / 2).toFixed(1)}px`;
   }
 
   function hideVrToasts() {
